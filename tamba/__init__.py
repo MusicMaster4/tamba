@@ -1,0 +1,39 @@
+"""tamba — a 2D motion-graphics framework built for AI agents.
+
+    from tamba import *
+
+    class Hello(Scene):
+        duration = 5
+        def build(self):
+            title = Title("Hello, tamba")
+            self.play(title.enter())
+            self.play(title.to(color=BLUE, dur=0.8))
+
+    # python -m tamba render hello.py
+"""
+from .color import *  # noqa: F401,F403
+from .color import gradient, radial, sweep, mix, alpha, lighten, darken, ramp, sample, rgba, to_hex, Gradient, palette, series, use_palette, PALETTES
+from . import easing
+from .node import Node, Group, Selection, BBox, frame, pt, UP, DOWN, LEFT, RIGHT, CENTER, ORIGIN, UL, UR, DL, DR
+from .shapes import (Shape, Path, Circle, Dot, Ellipse, Rect, Square, Bar, Line, Arrow, Polygon, RegularPolygon,
+                     Triangle, Star, Arc, Sector, Ring, Curve, Polyline, Bezier, Parametric, Brace, Custom, Image,
+                     Dynamic, svg_path, TAU)
+from .text import (Text, Counter, Glyph, compact, Display, Title, Heading, Subtitle, Body, Label, Caption, Quote,
+                   Mono, fonts, register_font, set_font)
+from .anim import Anim, Par, Seq, stagger, Wait, Call, Tween, From, Out, Draw, Wave, MoveAlong, Var
+from .scene import Scene, Camera
+from .mathtex import Math
+from .icons import Icon, find_icons
+from .morph import morph, Morph
+from .code import Code
+from .particles import Points, project
+from .ui import (Footer, Box, Pill, connect, Legend, Stat, CountUp, ProgressRing, ProgressBar, underline,
+                 strike, outline, marker, callout, DotGrid, GridLines, Glow)
+from .charts import Axes, BarChart, PieChart, LineChart, Timeline, Table, Surface, nice_range
+from .renderer import render, still, sheet
+
+import math
+import numpy as np
+
+PI = math.pi
+__version__ = "0.1.0"

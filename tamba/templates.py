@@ -1,0 +1,142 @@
+"""Scene scaffolds for `python -m tamba new NAME --template T`."""
+from __future__ import annotations
+
+import os
+import re
+
+_HEAD = "from tamba import *\n\n\n"
+
+TEMPLATES = {
+    "blank": ("empty 15s scene with one narration line", '''class {cls}(Scene):
+    duration = 15
+    palette = "aurora"
+
+    def build(self):
+        dot = Circle(120, fill=ACCENT)
+        self.play(dot.enter("pop"), self.caption("One line of narration."))
+        self.wait(1)
+'''),
+    "bars": ("bar chart with one bar singled out", '''class {cls}(Scene):
+    duration = 15
+    palette = "glacier"
+
+    def build(self):
+        chart = BarChart({{"A": 12, "B": 30, "C": 22, "D": 17}}, width=1200, height=560).move_to(0, 60)
+        self.play(chart.enter(), self.caption("What the chart shows."))
+        self.wait(1)
+        self.play(chart.highlight("B", color=ACCENT2), self.caption("[B](accent2) is the one to notice."))
+        self.wait(2)
+'''),
+    "pie": ("ring chart stepping through its slices", '''class {cls}(Scene):
+    duration = 15
+    palette = "ember"
+
+    def build(self):
+        pie = PieChart({{"A": 40, "B": 30, "C": 20, "D": 10}}, radius=320, inner=0.8).move_to(0, 50)
+        self.play(pie.enter(), self.caption("The whole picture."))
+        for name in pie.names[:3]:
+            self.play(pie.highlight(name), self.caption(f"About [{{name}}](accent2)."))
+            self.wait(1.4)
+        self.play(pie.reset(), self.caption())
+'''),
+    "line": ("line chart over time", '''class {cls}(Scene):
+    duration = 15
+    palette = "meadow"
+
+    def build(self):
+        chart = LineChart({{"Series": [3, 5, 4, 8, 12, 11, 16, 21]}},
+                          x=["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8"], width=1300, height=560)
+        chart.move_to(-40, 60)
+        self.play(chart.enter(), self.caption("What the line shows."))
+        self.wait(2)
+'''),
+    "timeline": ("timeline of events", '''class {cls}(Scene):
+    duration = 15
+    palette = "meadow"
+
+    def build(self):
+        tl = Timeline([("1969", "First event", "detail"), ("1984", "Second"), ("2007", "Third", "detail"),
+                       ("2024", "Fourth")], width=1500).move_to(0, 40)
+        self.play(tl.enter(dur=5))
+        self.wait(2)
+'''),
+    "math": ("function plot with a formula and a moving point", '''class {cls}(Scene):
+    duration = 15
+    palette = "dusk"
+
+    def build(self):
+        f = lambda x: np.sin(x)
+        ax = Axes(x=(-6, 6, 2), y=(-2, 2, 1), width=1150, height=600).move_to(-250, 50)
+        curve = ax.plot(f, stroke=gradient(*palette()))
+        eq = Math(r"f(x) = \\sin x", size=64).to_corner(UR, 110)
+        self.play(ax.enter(), eq.enter("write"))
+        dot = ax.tracker(f, -5, fill=ACCENT2, glow=10)
+        self.play(dot.enter("pop"))
+        self.play(dot.to(u=5, dur=4))
+'''),
+    "surface": ("animated 3D wireframe of z = f(x, y, t)", '''class {cls}(Scene):
+    duration = 15
+    palette = "aurora"
+
+    def build(self):
+        f = lambda x, y, t: np.sin(np.hypot(x, y) - t * 2) * np.exp(-np.hypot(x, y) * 0.12)
+        surf = Surface(f, x=(-9, 9), y=(-9, 9), size=1500, zscale=2.4, glow=10).move_to(0, -120)
+        surf.always(lambda s, t: setattr(s, "yaw", 30 + t * 8))
+        surf.reveal_r = 0.0
+        self.add(surf)
+        self.play(surf.to(reveal_r=1.0, dur=3))
+        self.wait(4)
+'''),
+    "points": ("glowing 3D curve / particle cloud (GPU)", '''class {cls}(Scene):
+    duration = 15
+    palette = "ember"
+
+    def build(self):
+        u = np.linspace(0, 40 * np.pi, 9000)
+        knot = np.c_[np.cos(u) * (3 + np.cos(1.5 * u)), np.sin(u) * (3 + np.cos(1.5 * u)), np.sin(1.5 * u) * 2]
+        curve = Points(knot, connect=True, size=2, unit=110, glow=5, add=False, draw_end=0.0)
+        curve.always(lambda c, t: setattr(c, "yaw", t * 15))
+        self.add(curve)
+        self.play(curve.to(draw_end=1.0, dur=8, ease="in_out_sine"))
+        self.wait(2)
+'''),
+    "diagram": ("boxes connected by arrows", '''class {cls}(Scene):
+    duration = 15
+
+    def build(self):
+        boxes = Group(Box("Client", icon="monitor"), Box("API", icon="server"), Box("Database", icon="database"))
+        boxes.arrange(RIGHT, 190).move_to(0, 60)
+        arrows = [connect(a, b) for a, b in zip(boxes, boxes[1:])]
+        self.play(boxes.enter("pop", lag=0.15), self.caption("How a request travels."))
+        self.play(*[a.enter("draw") for a in arrows], lag=0.2)
+        self.wait(2)
+'''),
+    "type": ("kinetic typography", '''class {cls}(Scene):
+    duration = 15
+    palette = "paper"
+
+    def build(self):
+        a = Title("First big idea.", size=170)
+        self.play(a.enter("mask"))
+        self.wait(1.2)
+        b = Quote("Then a quieter line in serif italic.", max_width=1300)
+        self.play(a.exit("chars"), b.enter("blur", by="words"))
+        self.wait(2)
+'''),
+}
+
+
+def scaffold(name, template="blank"):
+    if template not in TEMPLATES:
+        return f"Unknown template {template!r}. Options: {', '.join(TEMPLATES)}"
+    path = name if name.endswith(".py") else name + ".py"
+    if os.path.exists(path):
+        return f"{path} already exists — not overwritten"
+    stem = os.path.splitext(os.path.basename(path))[0]
+    cls = "".join(p.capitalize() for p in re.split(r"[^A-Za-z0-9]+", stem) if p) or "MyScene"
+    if cls[0].isdigit():
+        cls = "Scene" + cls
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(_HEAD + TEMPLATES[template][1].format(cls=cls))
+    return f"OK {path}  (class {cls})  ->  python -m tamba render {path}"

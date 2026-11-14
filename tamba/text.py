@@ -1,0 +1,579 @@
+"""Text: HarfBuzz-shaped, kerned, laid out as lines > words > glyph shapes.
+
+Every glyph is its own vector Shape, so any text can be animated per char / word / line,
+drawn on stroke by stroke, recoloured in part, or morphed.
+"""
+from __future__ import annotations
+
+import os
+import re
+
+import skia
+import uharfbuzz as hb
+
+from . import color as C
+from .node import Group, Selection
+from .shapes import Shape
+
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
+WEIGHTS = {"thin": 100, "extralight": 200, "light": 300, "regular": 400, "normal": 400, "medium": 500,
+           "semibold": 600, "bold": 700, "extrabold": 800, "black": 900}
+
+# Short names for the bundled families. Any other family is looked up in the font folders by its real name.
+ALIASES = {"serif": "Newsreader", "sans": "Inter", "mono": "JetBrains Mono", "display": "Instrument Serif"}
+DEFAULT = {"font": "sans"}
+_registry = None
+_blobs: dict = {}
+_faces: dict = {}
+_fallbacks = None
+
+
+def font_dirs():
+    """Folders scanned for .ttf / .otf files: bundled, ./fonts next to where you run, and $TAMBA_FONTS."""
+    dirs = [FONT_DIR, os.path.join(os.getcwd(), "fonts")]
+    dirs += [d for d in os.environ.get("TAMBA_FONTS", "").split(os.pathsep) if d]
+    return [d for d in dirs if os.path.isdir(d)]
+
+
+def _describe(path):
+    from fontTools.ttLib import TTFont
+    tt = TTFont(path, lazy=True, fontNumber=0)
+    nm = tt["name"]
+    fam = nm.getDebugName(16) or nm.getDebugName(1) or os.path.splitext(os.path.basename(path))[0]
+    os2 = tt["OS/2"] if "OS/2" in tt else None
+    sub = (nm.getDebugName(17) or nm.getDebugName(2) or "").lower()
+    axes = {a.axisTag: (a.minValue, a.defaultValue, a.maxValue) for a in tt["fvar"].axes} if "fvar" in tt else {}
+    info = dict(path=path, family=fam, weight=os2.usWeightClass if os2 else 400,
+                italic=bool(os2 and os2.fsSelection & 1) or "italic" in sub or "oblique" in sub, axes=axes)
+    tt.close()
+    return info
+
+
+def _fonts():
+    global _registry
+    if _registry is None:
+        _registry = {}
+        for d in font_dirs():
+            for f in sorted(os.listdir(d)):
+                if f.lower().endswith((".ttf", ".otf")):
+                    try:
+                        info = _describe(os.path.join(d, f))
+                    except Exception:
+                        continue
+                    _registry.setdefault(info["family"].lower(), []).append(info)
+    return _registry
+
+
+def fonts():
+    """Family names available by name (bundled + ./fonts + $TAMBA_FONTS)."""
+    return sorted({v[0]["family"] for v in _fonts().values()})
+
+
+def register_font(path, name=None):
+    """Make a font file usable by name: register_font("dl/MyFont.ttf") -> Text("hi", font="My Font")."""
+    info = _describe(path)
+    if name:
+        info["family"] = name
+    _fonts().setdefault(info["family"].lower(), []).append(info)
+    return info["family"]
+
+
+def set_font(name):
+    """Default family for all text created afterwards (Scene.font does this for you)."""
+    DEFAULT["font"] = name
+
+
+class _Pen:
+    def __init__(self):
+        self.p = skia.Path()
+        self.cur = (0.0, 0.0)
+
+    def moveTo(self, a):
+        self.p.moveTo(a[0], a[1])
+        self.cur = a
+
+    def lineTo(self, a):
+        self.p.lineTo(a[0], a[1])
+        self.cur = a
+
+    def qCurveTo(self, *pts):
+        pts = list(pts)
+        while len(pts) > 2:  # implied on-curve points between consecutive controls
+            c, n = pts[0], pts[1]
+            mid = ((c[0] + n[0]) / 2, (c[1] + n[1]) / 2)
+            self.p.quadTo(c[0], c[1], mid[0], mid[1])
+            pts.pop(0)
+        self.p.quadTo(pts[0][0], pts[0][1], pts[1][0], pts[1][1])
+        self.cur = pts[1]
+
+    def curveTo(self, *pts):
+        self.p.cubicTo(pts[0][0], pts[0][1], pts[1][0], pts[1][1], pts[2][0], pts[2][1])
+        self.cur = pts[2]
+
+    def closePath(self):
+        self.p.close()
+
+    def endPath(self):
+        pass
+
+
+class Face:
+    """One font file at one variation setting."""
+
+    def __init__(self, path, var=()):
+        blob = _blobs.get(path)
+        if blob is None:
+            blob = _blobs[path] = hb.Blob.from_file_path(path)
+        self.face = hb.Face(blob)
+        self.font = hb.Font(self.face)
+        if var:
+            self.font.set_variations(dict(var))
+        self.upem = self.face.upem
+        self.cap = self._top("H") or self.upem * 0.7
+        self.xh = self._top("x") or self.upem * 0.5
+        ext = self.font.get_font_extents("ltr")
+        self.ascender, self.descender = ext.ascender, ext.descender
+        self._raw: dict = {}
+        self._sized: dict = {}
+        sp = self.font.get_nominal_glyph(32)
+        self.space = self.font.get_glyph_h_advance(sp) if sp else self.upem * 0.28
+
+    def _top(self, ch):
+        g = self.font.get_nominal_glyph(ord(ch))
+        if not g:
+            return None
+        e = self.font.get_glyph_extents(g)
+        return e.y_bearing if e else None
+
+    def has(self, ch) -> bool:
+        return bool(self.font.get_nominal_glyph(ord(ch)))
+
+    def raw(self, gid) -> skia.Path:
+        p = self._raw.get(gid)
+        if p is None:
+            pen = _Pen()
+            self.font.draw_glyph_with_pen(gid, pen)
+            p = self._raw[gid] = pen.p
+        return p
+
+    def glyph(self, gid, size, adv, cap, dx=0.0, dy=0.0) -> skia.Path:
+        """Outline at `size` px, y down, origin at the centre of the glyph's cap box."""
+        key = (gid, size, adv, cap, dx, dy)
+        p = self._sized.get(key)
+        if p is None:
+            s = size / self.upem
+            m = skia.Matrix.Scale(s, -s)
+            m.postTranslate(-adv / 2 + dx, cap / 2 - dy)
+            p = skia.Path()
+            self.raw(gid).transform(m, p)
+            if len(self._sized) > 6000:
+                self._sized.clear()
+            self._sized[key] = p
+        return p
+
+    def shape(self, text, features=None):
+        buf = hb.Buffer()
+        buf.add_str(text)
+        buf.guess_segment_properties()
+        hb.shape(self.font, buf, features or {})
+        return [(i.codepoint, i.cluster, p.x_advance, p.x_offset, p.y_offset)
+                for i, p in zip(buf.glyph_infos, buf.glyph_positions)]
+
+
+def _weight(w):
+    if isinstance(w, str):
+        return WEIGHTS[w.lower().replace("-", "").replace(" ", "")]
+    return int(w)
+
+
+def _system_font(family, weight, italic):
+    from matplotlib import font_manager as fm
+    prop = fm.FontProperties(family=family, weight=weight, style="italic" if italic else "normal")
+    try:
+        return fm.findfont(prop, fallback_to_default=False)
+    except Exception:
+        raise ValueError(f"Font {family!r} not found. Available: {', '.join(fonts())} (aliases: serif, sans, mono, "
+                         f"display). Add one with `python -m tamba font add \"{family}\"`, drop a .ttf into "
+                         f"./fonts, or pass a file path.") from None
+
+
+def get_face(family=None, weight=400, italic=False, size=48.0) -> Face:
+    weight = _weight(weight)
+    family = family or DEFAULT["font"]
+    family = ALIASES.get(family.lower(), family)
+    if family.lower().endswith((".ttf", ".otf", ".ttc")):
+        if not os.path.exists(family):
+            raise ValueError(f"Font file not found: {family}")
+        cands = [_describe(family)]
+    else:
+        cands = _fonts().get(family.lower())
+    if not cands:
+        key = (_system_font(family, weight, italic), ())
+    else:
+        pool = [c for c in cands if c["italic"] == italic] or cands
+        best = min(pool, key=lambda c: (0 if "wght" in c["axes"] else 1, abs(c["weight"] - weight)))
+        var = []
+        for tag, (lo, df, hi) in best["axes"].items():
+            if tag == "wght":
+                var.append((tag, float(max(lo, min(hi, weight)))))
+            elif tag == "opsz":
+                var.append((tag, float(max(lo, min(hi, size * 0.6)))))
+            elif tag == "ital" and italic and not best["italic"]:
+                var.append((tag, float(hi)))
+            elif tag == "slnt" and italic and not best["italic"]:
+                var.append((tag, float(lo)))
+        key = (best["path"], tuple(var))
+    f = _faces.get(key)
+    if f is None:
+        f = _faces[key] = Face(*key)
+    return f
+
+
+def _fallback_faces():
+    global _fallbacks
+    if _fallbacks is None:
+        _fallbacks = []
+        cands = []
+        try:
+            import matplotlib
+            cands.append(os.path.join(matplotlib.get_data_path(), "fonts", "ttf", "DejaVuSans.ttf"))
+        except Exception:
+            pass
+        cands += [r"C:\Windows\Fonts\seguisym.ttf", "/System/Library/Fonts/Apple Symbols.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+        for c in cands:
+            if os.path.exists(c):
+                try:
+                    _fallbacks.append(Face(c))
+                except Exception:
+                    pass
+    return _fallbacks
+
+
+# ------------------------------------------------------------------ markup
+_MK = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*|\*(?=\S)(.+?)(?<=\S)\*|`(.+?)`|\[([^\]\n]+)\]\((#?\w+)\)", re.S)
+
+
+def _is_color(s):
+    try:
+        C.rgba(s)
+        return True
+    except Exception:
+        return False
+
+
+def parse_markup(s, st=None):
+    """'**bold** *italic* `mono` [text](colour)' -> [(text, style_dict)]"""
+    st = st or {}
+    out, pos = [], 0
+    for m in _MK.finditer(s):
+        if m.group(4) is not None and not _is_color(m.group(5)):
+            continue
+        if m.start() > pos:
+            out.append((s[pos:m.start()], st))
+        if m.group(1) is not None:
+            out += parse_markup(m.group(1), {**st, "bold": True})
+        elif m.group(2) is not None:
+            out += parse_markup(m.group(2), {**st, "italic": True})
+        elif m.group(3) is not None:
+            out.append((m.group(3), {**st, "font": "mono"}))
+        else:
+            out += parse_markup(m.group(4), {**st, "color": m.group(5)})
+        pos = m.end()
+    if pos < len(s):
+        out.append((s[pos:], st))
+    return out
+
+
+class Glyph(Shape):
+    """One shaped glyph. Bounds are the cap-height box, so layout ignores descenders."""
+
+    def __init__(self, path, adv, cap, fill, char="", ci=0):
+        Shape.__init__(self, path, fill=fill, stroke_width=2.0)
+        self._box = skia.Rect.MakeLTRB(-adv / 2, -cap / 2, adv / 2, cap / 2)
+        self._grad_rect = None
+        self.char = char
+        self.ci = ci
+
+    def _own_bounds(self):
+        return self._box
+
+    def _set_paint(self, paint, spec, a):
+        if isinstance(spec, C.Gradient):
+            paint.setShader(spec.shader(self._grad_rect or self._box, a))
+            paint.setDither(True)
+        else:
+            paint.setColor4f(C.sk(spec, a))
+
+
+class Text(Group):
+    """Text("Hello **world**", size=64, color=FG, weight=500, font="sans"|"serif"|"mono"|"display"|"Any Family"|"file.ttf")
+
+    Markup: **bold**  *italic*  `mono`  [text](colour).   "\\n" breaks lines; max_width wraps.
+    align: "left" | "center" | "right" (multi-line).  anchor: which side stays put when the text changes.
+    .chars / .words / .lines give the pieces; .find("word") selects a substring.
+    """
+
+    is_text = True
+
+    def __init__(self, text="", size=48.0, color=None, font=None, weight=500, italic=False, align="center",
+                 max_width=None, line_height=1.3, tracking=None, anchor="center", tabular=False,
+                 markup=True, upper=False, features=None, spans=None, **kw):
+        Group.__init__(self)
+        self._text = str(text)
+        self._size = float(size)
+        self._color = color if color is not None else C.FG
+        self.font, self.weight, self.italic = font or DEFAULT["font"], _weight(weight), italic
+        self.align, self.max_width, self.line_height = align, max_width, line_height
+        self.tracking, self.anchor, self.markup, self.upper = tracking, anchor, markup, upper
+        self.spans = spans      # [(text, {color, bold, italic, font})] bypasses markup
+        self.features = dict(features or {})
+        if tabular:
+            self.features["tnum"] = True
+        self.plain = ""
+        self.lines, self.words, self.chars = [], [], []
+        self._layout()
+        if kw:
+            self.set(**kw)
+
+    # ---------------------------------------------------------------- props
+    @property
+    def text(self):
+        return self._text
+
+    @text.setter
+    def text(self, s):
+        s = str(s)
+        if s != self._text:
+            self._text = s
+            self._layout()
+
+    def set_text(self, s):
+        self.text = s
+        return self
+
+    @property
+    def size(self):
+        return self._size
+
+    @size.setter
+    def size(self, v):
+        if v != self._size:
+            self._size = float(v)
+            self._layout()
+
+    @property
+    def color(self):
+        return self._color
+
+    @color.setter
+    def color(self, c):
+        self._color = c
+        for g in self.chars:
+            g.fill = c
+
+    def _after_copy(self, src):
+        self.lines = list(self.children)
+        self.words = [w for ln in self.lines for w in ln.children]
+        self.chars = [g for w in self.words for g in w.children]
+        self.features = dict(src.features)
+
+    # ---------------------------------------------------------------- layout
+    def _style_face(self, st):
+        w = self.weight
+        if st.get("bold"):
+            w = min(900, max(700, w + 250))
+        return get_face(st.get("font", self.font), w, self.italic or st.get("italic", False), self._size)
+
+    def _layout(self):
+        for c in self.children:
+            c.parent = None
+        self.children = []
+        size = self._size
+        text = self._text.upper() if self.upper else self._text
+        spans = self.spans if self.spans is not None else parse_markup(text) if self.markup else [(text, {})]
+        base = self._style_face({})
+        cap = base.cap * size / base.upem
+        trk = self.tracking
+        if trk is None:
+            if ALIASES.get(self.font, self.font) == "Inter":
+                trk = -0.022 if size >= 60 else -0.012 if size >= 34 else 0.0
+            else:
+                trk = -0.012 if size >= 60 and self.font != "mono" else 0.0
+        trk_px = trk * size
+        space = base.space * size / base.upem + trk_px
+
+        # chars with style -> paragraphs -> words
+        chars = []
+        for s, st in spans:
+            for ch in s:
+                chars.append((ch, st))
+        self.plain = "".join(ch for ch, _ in chars)
+        paras, cur, word = [], [], []
+        for ci, (ch, st) in enumerate(chars):
+            if ch == "\n":
+                if word:
+                    cur.append(word)
+                paras.append(cur)
+                cur, word = [], []
+            elif ch in " \t":
+                if word:
+                    cur.append(word)
+                    word = []
+                else:
+                    cur.append([])  # extra space
+            else:
+                word.append((ci, ch, st))
+        if word:
+            cur.append(word)
+        paras.append(cur)
+
+        fb = None
+        lines = []  # each: list of (glyph_records, width)
+        for para in paras:
+            line, lw = [], 0.0
+            for w in para:
+                recs, pen = [], 0.0
+                i = 0
+                while i < len(w):
+                    st = w[i][2]
+                    face = self._style_face(st)
+                    j = i
+                    use = face
+                    if not face.has(w[i][1]):
+                        if fb is None:
+                            fb = _fallback_faces()
+                        use = next((f for f in fb if f.has(w[i][1])), face)
+                    while j < len(w) and w[j][2] is st and \
+                            ((use is face and (face.has(w[j][1]) or not any(f.has(w[j][1]) for f in (fb or []))))
+                             or (use is not face and not face.has(w[j][1]) and use.has(w[j][1]))):
+                        j += 1
+                    if j == i:
+                        j = i + 1
+                    run = "".join(c[1] for c in w[i:j])
+                    k = size / use.upem
+                    col = st.get("color", None)
+                    for gid, cl, adv, xo, yo in use.shape(run, self.features):
+                        a = adv * k + trk_px
+                        recs.append((use, gid, a, xo * k, yo * k, col, w[i + cl][0], run[cl], pen))
+                        pen += a
+                    i = j
+                ww = pen - (trk_px if recs else 0.0)
+                add = (space if line else 0.0) + ww
+                if self.max_width and line and lw + add > self.max_width and recs:
+                    lines.append((line, lw))
+                    line, lw = [], 0.0
+                    add = ww
+                line.append((recs, ww, lw + add - ww))
+                lw += add
+            lines.append((line, lw))
+
+        n = len(lines)
+        LH = size * self.line_height
+        bw = max((lw for _, lw in lines), default=0.0)
+        ax = {"center": 0.0, "left": bw / 2, "right": -bw / 2}[self.anchor]
+        top = (n - 1) * LH / 2 + cap / 2
+        block = (ax - bw / 2, -top, ax + bw / 2, top)  # l, t, r, b in internal coords
+        self.lines, self.words, self.chars = [], [], []
+        for li, (line, lw) in enumerate(lines):
+            lx = {"center": -lw / 2, "left": -bw / 2, "right": bw / 2 - lw}[self.align] + ax
+            ly = (n - 1) * LH / 2 - li * LH
+            lg = Group()
+            lg.x, lg.y = lx + lw / 2, ly
+            lg.parent = self
+            self.children.append(lg)
+            self.lines.append(lg)
+            for recs, ww, wx in line:
+                if not recs:
+                    continue
+                wg = Group()
+                wg.x = wx + ww / 2 - lw / 2
+                wg.parent = lg
+                lg.children.append(wg)
+                self.words.append(wg)
+                for face, gid, adv, xo, yo, col, ci, ch, pen in recs:
+                    g = Glyph(face.glyph(gid, size, adv, cap, xo, yo), adv, cap,
+                              col if col is not None else self._color, ch, ci)
+                    g.x = pen + adv / 2 - ww / 2
+                    g.parent = wg
+                    wg.children.append(g)
+                    gx, gy = lg.x + wg.x + g.x, -ly
+                    g._grad_rect = skia.Rect.MakeLTRB(block[0] - gx, block[1] - gy, block[2] - gx, block[3] - gy)
+                    self.chars.append(g)
+        self._cap, self._lh = cap, LH
+
+    def _own_bounds(self):
+        if self.chars:
+            return None
+        return skia.Rect.MakeLTRB(0, -self._cap / 2, 0, self._cap / 2)
+
+    # ---------------------------------------------------------------- queries
+    def find(self, sub, nth=0):
+        """Glyphs of the nth occurrence of a substring (in the text without markup)."""
+        hay = self.plain
+        i = -1
+        for _ in range(nth + 1):
+            i = hay.find(sub.upper() if self.upper else sub, i + 1)
+            if i < 0:
+                raise ValueError(f"{sub!r} not found in {hay!r}")
+        return Selection([g for g in self.chars if i <= g.ci < i + len(sub)])
+
+    def __repr__(self):
+        return f"<Text {self.plain[:28]!r}>"
+
+
+def compact(v, digits=1):
+    """1284 -> 1,284   12900 -> 12.9K   4200000 -> 4.2M"""
+    a = abs(v)
+    for lim, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e4, "K")):
+        if a >= lim:
+            s = f"{v / (lim if suf != 'K' else 1e3):.{digits}f}"
+            return (s.rstrip("0").rstrip(".") if "." in s else s) + suf
+    return f"{v:,.0f}"
+
+
+class Counter(Text):
+    """Animated number: c = Counter(0, "{:,.0f}"); play(c.to(value=1200)).  fmt may be "compact" or a callable."""
+
+    _props = Text._props + ("value",)
+
+    def __init__(self, value=0.0, fmt="{:,.0f}", **kw):
+        self._value = float(value)
+        self.fmt = fmt
+        kw.setdefault("tabular", True)
+        kw.setdefault("markup", False)
+        super().__init__(self._format(value), **kw)
+
+    def _format(self, v):
+        if callable(self.fmt):
+            return str(self.fmt(v))
+        if self.fmt == "compact":
+            return compact(v)
+        return self.fmt.format(v)
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, v):
+        self._value = float(v)
+        self.text = self._format(self._value)
+
+
+# ------------------------------------------------------------------ type scale (ready-made styles)
+def _style(**base):
+    def make(text, **kw):
+        return Text(text, **{**base, **kw})
+    return make
+
+
+Display = _style(size=170, weight=400, font="display", line_height=1.0)
+Title = _style(size=112, weight=650, line_height=1.08)
+Heading = _style(size=64, weight=600, line_height=1.15)
+Subtitle = _style(size=40, weight=400, color=C.SOFT)
+Body = _style(size=36, weight=400, color=C.SOFT, line_height=1.45)
+Label = _style(size=28, weight=500, color=C.SOFT)
+Caption = _style(size=26, weight=400, color=C.MUTED)
+Quote = _style(size=80, weight=400, font="serif", italic=True, line_height=1.2)
+Mono = _style(size=30, weight=400, font="mono")

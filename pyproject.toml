@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tamba"
+version = "0.1.0"
+description = "A 2D motion-graphics framework built for AI agents: one Python file in, a GPU-rendered video out."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "skia-python>=138",
+    "numpy",
+    "uharfbuzz",
+    "moderngl",
+    "matplotlib",
+    "fonttools",
+    "pygments",
+    "imageio-ffmpeg",
+]
+
+[project.scripts]
+tamba = "tamba.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tamba*"]
+
+[tool.setuptools.package-data]
+tamba = ["assets/*", "assets/fonts/*"]
