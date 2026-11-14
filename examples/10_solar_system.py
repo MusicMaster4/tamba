@@ -7,7 +7,6 @@ PLANETS = [("Mercury", 110, 0.241, 7, "#B9B3A8", 40), ("Venus", 170, 0.615, 12, 
            ("Jupiter", 500, 11.86, 54, "#D9A774", 205), ("Saturn", 680, 29.46, 44, "#E6D29A", 25),
            ("Uranus", 850, 84.01, 30, "#8FD6E0", 335), ("Neptune", 1000, 164.8, 29, "#5B7FE8", 160)]
 YEAR = 3.2     # seconds of video per Earth year
-TAIL = 14      # segments in each fading orbit trail
 
 
 class SolarSystem(Scene):
@@ -33,15 +32,7 @@ class SolarSystem(Scene):
             lab = Caption(name, size=26 if not big else 54, color=SOFT)      # sits radially outside its planet
             lab.always(lambda n, t, r=r + size + (30 if not big else 66), w=w, ph=ph:
                        n.move_to(r * np.cos(ph + w * t), r * np.sin(ph + w * t)))
-            span = min(150.0, 26 + 900 / r * 20)                             # fading tail behind the planet
-            tail = Group(*[Arc(r, 0, 0, stroke=alpha(col, 0.6 * (1 - i / TAIL) ** 1.5), cap="butt",
-                               stroke_width=3 if not big else 7) for i in range(TAIL)])
-
-            def sweep_tail(g, t, w=w, ph=ph, span=span):
-                a = np.degrees(ph + w * t)
-                for i, seg in enumerate(g.children):
-                    seg.end, seg.start = a - span * i / TAIL, a - span * (i + 1) / TAIL - 0.4
-            tail.always(sweep_tail)
+            tail = Trail(p, length=70 if not big else 160, width=3 if not big else 7, color=col)
             bodies.add(p)
             labels.add(lab)
             trails.add(tail)
@@ -50,7 +41,7 @@ class SolarSystem(Scene):
         clock.fixed = True
         clock.to_corner(UR, 90)
 
-        self.camera.zoom = 1.5
+        self.camera.zoom, self.camera.y = 1.3, -50
         self.play(sun.enter("grow", dur=1.2), orbits[:4].enter("draw", dur=1.4, lag=0.15), clock.enter("fade"),
                   self.caption("Orbital periods are to scale. Sizes and distances are not."))
         self.play(*[b.enter("pop") for b in bodies[:4]], *[l.enter("fade") for l in labels[:4]],
@@ -58,7 +49,7 @@ class SolarSystem(Scene):
         self.wait(2.8)
 
         # pull back to reveal the giants
-        self.play(self.camera.to(zoom=0.5, dur=4.0, ease="in_out_cubic"),
+        self.play(self.camera.to(zoom=0.5, y=0, dur=4.0, ease="in_out_cubic"),
                   orbits[4:].enter("draw", dur=2.4, lag=0.3).after(0.6),
                   Par(*[b.enter("pop") for b in bodies[4:]], *[l.enter("fade") for l in labels[4:]],
                       *[t.enter("fade") for t in trails[4:]], lag=0.12).after(1.5),

@@ -7,6 +7,9 @@ Supports fractions, roots, sub/superscripts, sums, integrals, greek, \\mathbf, \
 """
 from __future__ import annotations
 
+import os
+import pickle
+
 import skia
 
 from . import color as C
@@ -18,11 +21,25 @@ _prop = None
 _cache: dict = {}
 
 
+def _disk(tex):
+    import hashlib
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), "tamba_math")
+    return d, os.path.join(d, hashlib.sha1(("v1|" + tex).encode()).hexdigest() + ".pkl")
+
+
 def _parse(tex):
     global _ttp, _prop
     hit = _cache.get(tex)
     if hit is not None:
         return hit
+    folder, path = _disk(tex)
+    try:
+        with open(path, "rb") as fh:
+            hit = _cache[tex] = pickle.load(fh)
+        return hit
+    except Exception:
+        pass
     if _ttp is None:
         from matplotlib.textpath import TextToPath
         from matplotlib.font_manager import FontProperties
@@ -33,8 +50,18 @@ def _parse(tex):
     except Exception as e:
         msg = str(e).strip().splitlines()
         raise ValueError(f"Math could not parse {tex!r}: {msg[-1] if msg else e}") from None
-    out = ([(gid, float(x), float(y), float(s)) for gid, x, y, s in info], gmap, rects)
+    used = {g[0] for g in info}
+    out = ([(gid, float(x), float(y), float(s)) for gid, x, y, s in info],
+           {k: ([(float(a), float(b)) for a, b in v], [int(c) for c in codes]) for k, (v, codes) in gmap.items()
+            if k in used},
+           [([(float(a), float(b)) for a, b in v], [int(c) for c in codes]) for v, codes in rects])
     _cache[tex] = out
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "wb") as fh:
+            pickle.dump(out, fh)
+    except Exception:
+        pass
     return out
 
 

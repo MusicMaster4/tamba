@@ -16,11 +16,26 @@ import skia
 
 from . import color as C
 from .anim import Anim, Par, Tween, Out, _flat
-from .node import Node, Group, frame, pt, EPOCH
+from .node import Node, Group, frame, pt, EPOCH, UPDATERS
 
 
 class _Stop(Exception):
     pass
+
+
+def _describe(a):
+    d = a.__dict__.get("_desc")
+    if d:
+        return d
+    kids = a.__dict__.get("anims")
+    if kids:
+        seen = []
+        for k in kids:
+            s = _describe(k)
+            if s not in seen:
+                seen.append(s)
+        return ", ".join(seen[:3]) + (" ..." if len(seen) > 3 else "")
+    return type(a).__name__
 
 
 def _alpha_cf(k):
@@ -113,6 +128,7 @@ class Scene:
     bg = C.BG
     duration = None         # seconds; if set the video is padded / cut to exactly this length
     seed = 0
+    _joined = False         # True when rendered as one chapter of a longer video (--join)
     palette = "aurora"      # colour world: aurora | ember | glacier | meadow | dusk | paper | [list of colours]
     font = "sans"           # default family: sans | serif | mono | display | any family in ./fonts | path.ttf
     bloom = 0.0             # 0..1 optional light bleed around bright marks (off: flat, crisp)
@@ -124,9 +140,12 @@ class Scene:
         C.use_palette(self.palette)
         _T.set_font(self.font)
         self._cap = None
+        UPDATERS.clear()
         frame.w, frame.h = float(self.size[0]), float(self.size[1])
         self.root = Group()
         self.hud = Group()
+        self.root.__dict__["_is_root"] = self.hud.__dict__["_is_root"] = True
+        self._log = []          # (start, end, text): what each play / wait does, for `check --timeline`
         self.camera = Camera()
         self.t = 0.0
         self._fi = -1
@@ -166,9 +185,11 @@ class Scene:
     # ------------------------------------------------------------ time
     def play(self, *anims, dur=None, ease=None, lag=None):
         """Run animations and wait for them. lag staggers them; dur overrides each one's length."""
+        t0 = self.t
         anims = self._sched(anims, dur, ease, lag, self.t)
         if anims:
             self._advance(self.t + max(a.total for a in anims))
+            self._log.append((t0, self.t, " + ".join(_describe(a) for a in anims)))
         return self
 
     def start(self, *anims, dur=None, ease=None, lag=None, delay=0.0):
@@ -182,6 +203,7 @@ class Scene:
         return self
 
     def wait(self, seconds=1.0):
+        self._log.append((self.t, self.t + seconds, "wait"))
         self._advance(self.t + seconds)
         return self
 
@@ -245,8 +267,13 @@ class Scene:
             self._tick(tf)
             if live:
                 dt = tf - last
-                self.root._update(tf, dt)
-                self.hud._update(tf, dt)
+                root, hud = self.root, self.hud
+                for n in tuple(UPDATERS.values()):
+                    top = n
+                    while top.parent is not None:
+                        top = top.parent
+                    if top is root or top is hud:
+                        n._update(tf, dt)
             last = tf
             self._fi = nf
             dirty = busy or live or self._touched or cam != self.camera._state()
@@ -255,6 +282,12 @@ class Scene:
                 self._sink(nf, tf, dirty)
             if self._limit is not None and nf >= self._limit:
                 raise _Stop
+            if self._soft is not None and nf >= self._soft:
+                # duration reached: stop emitting frames but let build() run on (cheaply, nothing is drawn),
+                # so the report can say exactly how much was cut off
+                self._sink, self._emitted, self._soft = None, nf + 1, None
+            elif self._emitted is not None and tf > self.duration + 900:
+                raise _Stop
         self._tick(target)
         self.t = target
 
@@ -262,16 +295,18 @@ class Scene:
         """Execute build(). sink(frame_index, t, dirty) is called once per frame. Returns frame count."""
         self._sink = sink
         self._limit = limit
+        self._soft = self._emitted = None
         if self.duration is not None:
             n = int(round(self.duration * self.fps)) - 1
-            self._limit = n if limit is None else min(n, limit)
+            if limit is None or limit > n:
+                self._soft = n
         try:
             self.build()
             end = self.t if self.duration is None else max(self.t, self.duration)
             self._advance(max(end, 1.0 / self.fps))
         except _Stop:
-            self.overran = self.duration is not None and self.t < self.duration - 1e-6 and False
-        return self._fi + 1
+            pass
+        return self._emitted if self._emitted is not None else self._fi + 1
 
     # ------------------------------------------------------------ narration
     def caption(self, text=None, size=38, color=None, y=None, **kw):
@@ -295,7 +330,9 @@ class Scene:
             a = new.enter("blur", by="words", lag=0.045, dur=0.7)
             a.delay += 0.2 if old is not None else 0.0
             an.append(a)
-        return Par(*an)
+        par = Par(*an)
+        par._desc = f'caption "{text[:44]}"' if text else "caption off"
+        return par
 
     def say(self, text=None, hold=1.6, **kw):
         """Show a narration caption and wait: self.say("One line of story.", hold=2)."""

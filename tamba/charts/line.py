@@ -2,13 +2,37 @@
 from __future__ import annotations
 
 import numpy as np
+import skia
 
 from .. import color as C
-from ..anim import Par, From, Draw
+from ..anim import Anim, Par, From, Draw
+from ..motion import Pen
 from ..node import Group, RIGHT, UP
 from ..shapes import Curve, Circle, Shape, _poly, _smooth
 from ..text import Text
 from .axes import Axes, nice_range, tick_text
+
+
+class _Fill(Anim):
+    """Uncover an area exactly up to the tip of the line that is being drawn above it."""
+
+    default_ease = "linear"
+
+    def __init__(self, area, line, dur, delay):
+        super().__init__(dur, None, delay)
+        self.area, self.line = area, line
+
+    def _prepare(self, scene):
+        self.area.visible = True
+        self.area.clip = skia.Rect.MakeLTRB(0, 0, 0, 0)
+
+    def update(self, a):
+        b = self.area._own_bounds()
+        x = self.area.to_local(self.line.point_at(self.line.draw_end))[0]
+        self.area.clip = skia.Rect.MakeLTRB(b.left() - 2, b.top() - 2, x, b.bottom() + 2)
+
+    def finish(self):
+        self.area.clip = None
 
 
 class LineChart(Group):
@@ -92,8 +116,9 @@ class LineChart(Group):
         for k, ln in enumerate(self.lines):
             t0 = 0.5 + k * lg
             an.append(Draw(ln, dur=d, delay=t0, ease="in_out_cubic"))
+            an.append(Pen(ln, dur=d, delay=t0, host=ax.over))
             if self.areas:
-                an.append(From(self.areas[k], reveal=(0, 0, 0, 1), dur=d, delay=t0, ease="in_out_cubic"))
+                an.append(_Fill(self.areas[k], ln, dur=d, delay=t0))
             an.append(From(self.dots[k], opacity=0, scale=0.2, dur=0.45, delay=t0 + d - 0.15, ease="out_back"))
             if self.end_labels:
                 an.append(From(self.end_labels[k], opacity=0, dx=-18, dur=0.5, delay=t0 + d - 0.05))

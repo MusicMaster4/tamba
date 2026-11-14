@@ -201,7 +201,9 @@ class BarChart(Group):
         else:
             tg = [float(v) for v in data]
         self.target = tg
-        return _BarsTo(self, tg, dur, ease or "in_out_cubic", lag=lag)
+        an = _BarsTo(self, tg, dur, ease or "in_out_cubic", lag=lag)
+        an._desc = 'bars.set_values()'
+        return an
 
     def highlight(self, *keys, color=None, dim=0.28, dur=0.5):
         """Emphasise some bars and dim the rest. color recolours the highlighted ones."""
@@ -211,7 +213,9 @@ class BarChart(Group):
             an.append(row.to(opacity=1.0 if i in idx else dim, dur=dur))
             if i in idx and color is not None:
                 an.append(self.bars[i].to(fill=_lit(color, 0 if self.horizontal else 90), dur=dur))
-        return Par(*an)
+        par = Par(*an)
+        par._desc = 'bars.highlight(' + ', '.join(str(k) for k in keys) + ')'
+        return par
 
     def unhighlight(self, dur=0.5):
         return Par(*[r.to(opacity=1.0, dur=dur) for r in self.rows],

@@ -147,3 +147,27 @@ def font_add(name, dest="fonts"):
         fam = T._describe(os.path.join(dest, fonts[0]["name"]))["family"]
         return (f"OK {len(fonts)} file(s) -> ./{dest}   use: font=\"{fam}\"  or  class S(Scene): font = \"{fam}\"")
     return f"No Google Font named {name!r}. Download any .ttf yourself and drop it into ./{dest}."
+
+
+def doctor() -> str:
+    """One-screen environment report, so nobody has to debug the toolchain by trial and error."""
+    import sys
+    out = [f"python   {sys.version.split()[0]}"]
+    try:
+        import skia
+        out.append(f"skia     {getattr(skia, '__version__', '?')}")
+    except Exception as e:
+        out.append(f"skia     MISSING ({e})")
+    try:
+        from . import renderer as R
+        t = R.Target(64, 64)
+        out.append(f"gpu      {R._gl['name'] if t.gpu else 'none - CPU rendering (' + str(R._gl.get('err', 'no OpenGL')) + ')'}")
+        exe = R.ffmpeg_exe()
+        out.append(f"ffmpeg   {exe}")
+        out.append(f"encoder  {'h264_nvenc (GPU)' if R._nvenc_ok(exe) else 'libx264 (CPU)'}")
+    except Exception as e:
+        out.append(f"render   PROBLEM: {e}")
+    from . import text as T
+    out.append(f"fonts    {', '.join(T.fonts())}")
+    out.append("ok       ready: python -m tamba new demo --template pie && python -m tamba render demo.py -q draft")
+    return "\n".join(out)

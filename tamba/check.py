@@ -28,6 +28,8 @@ def _targets(scene):
         a *= n.opacity
         if a < 0.35:
             return
+        if n.__dict__.get("_nolint"):
+            return
         if n.is_text or isinstance(n, (Math, Icon)):
             out.append((n, hud))
             return
@@ -66,7 +68,7 @@ def _spans(times, step):
     return runs
 
 
-def check(scene_cls, step=0.25, min_dur=1.0) -> str:
+def check(scene_cls, step=0.25, min_dur=1.0, timeline=False) -> str:
     """Run the scene (no rendering) and report layout problems that persist for at least min_dur seconds."""
     scene = scene_cls()
     every = max(1, int(round(step * scene.fps)))
@@ -131,4 +133,13 @@ def check(scene_cls, step=0.25, min_dur=1.0) -> str:
                 lines.append(f"~ {lab} sits within 22px of the frame edge  ({s:.1f}s-{e:.1f}s)")
     if not issues:
         lines.append("OK no off-frame or overlapping text")
+    if timeline:
+        for a, b, what in scene._log:
+            lines.append(f"  {a:5.2f}-{b:5.2f}  {what if len(what) <= 96 else what[:93] + '...'}")
     return "\n".join(lines)
+
+
+def issues(scene_cls) -> str:
+    """Only the problems (lines starting with '!' and timing notes) — printed after every render."""
+    rep = check(scene_cls).split("\n")[1:]
+    return "\n".join(l for l in rep if l.startswith("!") or l.startswith("~ build"))

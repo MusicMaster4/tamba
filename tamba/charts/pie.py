@@ -146,7 +146,9 @@ class PieChart(Group):
             an.append(Call(lambda: self._set_center(self.names[k], self.fmt)))
             an.append(self.center_value.to(value=self.shares[k], dur=dur, ease="out_cubic"))
             an.append(self.hub.pulse(1.06, dur=dur))
-        return Par(*an)
+        par = Par(*an)
+        par._desc = f'pie.highlight({self.names[k]})'
+        return par
 
     def reset(self, dur=0.6):
         an = [s.to(x=0.0, y=0.0, scale=1.0, opacity=1.0, dur=dur) for s in self.slices]
@@ -155,4 +157,6 @@ class PieChart(Group):
             lab, val, f = self._center_default
             an.append(Call(lambda: self._set_center(lab, f)))
             an.append(self.center_value.to(value=val, dur=dur))
-        return Par(*an)
+        par = Par(*an)
+        par._desc = 'pie.reset()'
+        return par

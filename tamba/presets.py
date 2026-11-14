@@ -4,7 +4,8 @@ ENTER presets (any node):  fade rise drop from_left from_right from_top from_bot
                            draw wipe wipe_left wipe_up wipe_down show
 Text-only:                 chars words lines typewriter write mask scramble  (plus any preset with by="chars"|"words"|"lines")
 EXIT presets:              fade fall rise shrink zoom blur to_left to_right to_top to_bottom wipe undraw
-Options: dur, ease, delay, lag (stagger), by ("chars"|"words"|"lines"|"children"|"leaves"), reverse (stagger order)
+Options: dur, ease, delay, lag (stagger), by ("chars"|"words"|"lines"|"children"|"leaves"),
+         reverse / order="center"|"edges"|"random" (stagger order)
 """
 from __future__ import annotations
 
@@ -83,6 +84,21 @@ def _dist(node, f):
     return f * max(26.0, min(64.0, h * 0.75))
 
 
+def _order(units, order):
+    """Stagger order: None (as listed) | "center" (middle first) | "edges" (ends first) | "random"."""
+    if not order or len(units) < 3:
+        return units
+    n = len(units)
+    if order == "random":
+        idx = list(range(n))
+        random.Random(11).shuffle(idx)
+    elif order in ("center", "edges"):
+        idx = sorted(range(n), key=lambda i: abs(i - (n - 1) / 2), reverse=order == "edges")
+    else:
+        raise ValueError(f"order={order!r}: use center, edges or random")
+    return [units[i] for i in idx]
+
+
 def _lag(n, by, lag):
     if lag is None:
         lag = LAG.get(by, 0.0)
@@ -95,7 +111,8 @@ def _unknown(kind, name, table, extra=()):
     return ValueError(f"Unknown {kind} preset {name!r}. Options: {', '.join(sorted(list(table) + list(extra)))}")
 
 
-def enter(node, preset=None, by=None, lag=None, dur=None, ease=None, delay=0.0, reverse=False, **over):
+def enter(node, preset=None, by=None, lag=None, dur=None, ease=None, delay=0.0, reverse=False, order=None,
+          **over):
     custom = getattr(node, "_enter", None)
     if preset is None and custom is not None and by is None:
         a = custom(**{k: v for k, v in dict(dur=dur, lag=lag, ease=ease).items() if v is not None})
@@ -134,7 +151,7 @@ def enter(node, preset=None, by=None, lag=None, dur=None, ease=None, delay=0.0, 
         spec["dur"] = dur
     if ease is not None:
         spec["ease"] = ease
-    units = _units(node, by)
+    units = _order(_units(node, by), order)
     if reverse:
         units = units[::-1]
     anims = []

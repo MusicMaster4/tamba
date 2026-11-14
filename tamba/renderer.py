@@ -198,8 +198,8 @@ class Writer:
             cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"]
         if encoder == "nvenc":
             # constant quality, with a ceiling so very busy scenes (dense moving line work) stay shareable
-            cap = max(8, round(22 * (w * h) / (1920 * 1080) * (fps / 60) ** 0.5))
-            cmd += ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", str(crf or 18),
+            cap = max(8, round(26 * (w * h) / (1920 * 1080) * (fps / 60) ** 0.5))
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p2", "-tune", "hq", "-rc", "vbr", "-cq", str(crf or 18),
                     "-b:v", "0", "-maxrate", f"{cap}M", "-bufsize", f"{cap * 2}M", "-profile:v", "high",
                     "-spatial-aq", "1", "-aq-strength", "8", "-bf", "2"]
         else:
@@ -255,12 +255,31 @@ def _dims(scene_cls, quality="hd", fps=None, scale=None):
 
 
 def _auto_workers(frames):
-    # One process already saturates the GPU + encoder for typical scenes; extra workers only pay off when
-    # per-frame Python work dominates (very heavy scenes). Opt in with --workers N or TAMBA_WORKERS.
-    return max(1, int(os.environ.get("TAMBA_WORKERS", "1")))
+    # Longer renders are split over a few processes (each simulates the scene up to its slice and draws only
+    # that slice). Short ones are not worth the extra start-up. Override with --workers N or TAMBA_WORKERS.
+    if os.environ.get("TAMBA_WORKERS"):
+        return max(1, int(os.environ["TAMBA_WORKERS"]))
+    if frames < 600 or (os.cpu_count() or 1) < 8:
+        return 1
+    return 3
 
 
-def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n, quiet):
+def concat(parts, out):
+    """Join mp4 files that share codec settings without re-encoding."""
+    tmp = tempfile.mkdtemp(prefix="tamba_")
+    try:
+        lst = os.path.join(tmp, "list.txt")
+        with open(lst, "w", encoding="utf-8") as f:
+            f.writelines("file '" + os.path.abspath(x).replace(os.sep, "/") + "'" + chr(10) for x in parts)
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        r = subprocess.run([ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                            "-i", lst, "-c", "copy", "-movflags", "+faststart", out], capture_output=True)
+        return r.returncode == 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n, quiet, idle=None):
     """Split the frame range over worker processes (each simulates up to its slice, draws only that), then join."""
     import inspect
     try:
@@ -280,7 +299,9 @@ def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n
         part = os.path.join(tmp, f"part{k}.mp4")
         parts.append(part)
         cmd = [sys.executable, "-m", "tamba", "render", src, scene_cls.__name__, "-q", quality, "-o", part,
-               "--range", f"{edges[k]}:{edges[k + 1]}", "--encoder", encoder]
+               "--range", f"{edges[k]}:{edges[k + 1]}", "--encoder", encoder, "--no-lint"]
+        if getattr(scene_cls, "_joined", False):
+            cmd += ["--joined"]
         if fps:
             cmd += ["--fps", str(fps)]
         if crf:
@@ -289,6 +310,8 @@ def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n
             cmd += ["--cpu"]
         procs.append(subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
     ok = True
+    if idle is not None:
+        idle()              # the parent has nothing to do while the workers draw: lint the scene meanwhile
     for pr in procs:
         o, e = pr.communicate()
         ok = ok and pr.returncode == 0
@@ -309,7 +332,7 @@ def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n
 
 
 def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto", crf=None, quiet=False,
-           workers=None, frames=None):
+           workers=None, frames=None, idle=None):
     """Render a Scene subclass to an mp4. Returns a dict of stats.
 
     workers: processes to split the work over (default: automatic, up to 4).  frames=(a, b) renders a slice.
@@ -326,7 +349,8 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
         if workers > 1:
             if n_all is None:
                 n_all = int(round(duration_of(scene_cls) * scene_cls.fps))
-            dt = _render_parallel(base_cls, out, quality, fps, gpu, encoder, crf, workers, n_all, quiet)
+            dt = _render_parallel(base_cls, out, quality, fps, gpu, encoder, crf, workers, n_all, quiet, idle)
+            idle = None if dt is not None else idle
             if dt is not None:
                 if not quiet:
                     print(f"OK {out}  {n_all / scene_cls.fps:.2f}s  {w}x{h}@{scene_cls.fps}  {n_all} frames in "
@@ -372,6 +396,8 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
         wr.close()
     stats = st
     dt = time.perf_counter() - t0
+    if idle is not None:
+        idle()
     info = {"out": out, "frames": n, "seconds": n / scene.fps, "size": (w, h), "fps": scene.fps, "elapsed": dt,
             "drawn": stats["drawn"], "gpu": tgt.gpu, "encoder": wr.encoder, "built": scene.t}
     if not quiet:

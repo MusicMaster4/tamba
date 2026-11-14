@@ -52,15 +52,38 @@ def _describe(path):
 def _fonts():
     global _registry
     if _registry is None:
-        _registry = {}
+        import json
+        import tempfile
+        cache_file = os.path.join(tempfile.gettempdir(), "tamba_fonts.json")
+        try:
+            with open(cache_file, encoding="utf-8") as fh:
+                cache = json.load(fh)
+        except Exception:
+            cache = {}
+        _registry, fresh, dirty = {}, {}, False
         for d in font_dirs():
             for f in sorted(os.listdir(d)):
                 if f.lower().endswith((".ttf", ".otf")):
-                    try:
-                        info = _describe(os.path.join(d, f))
-                    except Exception:
-                        continue
+                    path = os.path.join(d, f)
+                    st = os.stat(path)
+                    key = f"{path}|{st.st_mtime_ns}|{st.st_size}"
+                    info = cache.get(key)
+                    if info is None:
+                        try:
+                            info = _describe(path)
+                        except Exception:
+                            continue
+                        dirty = True
+                    else:
+                        info["axes"] = {k: tuple(v) for k, v in info["axes"].items()}
+                    fresh[key] = info
                     _registry.setdefault(info["family"].lower(), []).append(info)
+        if dirty or len(fresh) != len(cache):
+            try:
+                with open(cache_file, "w", encoding="utf-8") as fh:
+                    json.dump(fresh, fh)
+            except Exception:
+                pass
     return _registry
 
 

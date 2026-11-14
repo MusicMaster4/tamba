@@ -7,29 +7,48 @@
 Charts, timelines, math, 3D wireframes, particle systems, kinetic type, diagrams. Kerned text, vector everything,
 a flat `#151515` canvas, and presets for the things an agent would otherwise have to hand-tune.
 
+## The shortest path: stories
+
+A *story* is a finished, paced mini-video. You supply data and narration; layout, motion, colour and timing are done.
+
 ```python
 from tamba import *
 
+class Mix(PieStory):
+    duration = 14
+    palette = "ember"
+    intro = "Where the world's electricity came from in 2023."
+    data = {"Coal": 35.4, "Gas": 22.5, "Hydro": 14.3, "Wind & solar": 13.3, "Nuclear": 9.1, "Other": 5.4}
+    beats = [("Coal", "[Coal](accent2) is still the largest source."),
+             ("Wind & solar", "[Wind and solar](accent2) are the fastest-growing slice.")]
+```
+
+```bash
+python -m tamba render mix.py            # -> out/mix.mp4
+python -m tamba render file.py --join    # several stories in one file -> one video
+```
+
+`PieStory` · `BarStory` (incl. bar races) · `LineStory` · `PlotStory` · `TimelineStory` · `NumberStory` · `QuoteStory`.
+[`examples/stories.py`](examples/stories.py) is a 68-second, six-chapter explainer in 60 lines:
+
+![](docs/preview/stories.webp)
+
+## Full control: scenes
+
+```python
 class Energy(Scene):
     duration = 15
     palette = "ember"
 
     def build(self):
-        pie = PieChart({"Coal": 35.4, "Gas": 22.5, "Hydro": 14.3, "Wind & solar": 13.3, "Nuclear": 9.1, "Other": 5.4},
-                       radius=330, inner=0.8, fmt="{:.1f}%").move_to(0, 50)
+        pie = PieChart({"Coal": 35.4, "Gas": 22.5, "Hydro": 14.3, "Other": 27.8}, radius=330, inner=0.8).move_to(0, 50)
         self.play(pie.enter(), self.caption("Where the world's electricity came from in 2023."))
         self.play(pie.highlight("Coal"), self.caption("[Coal](accent2) is still the largest source."))
         self.wait(2)
 ```
 
-```bash
-python -m tamba render energy.py        # -> out/energy.mp4
-```
-
-## Examples
-
-Every clip below is ~40 lines of Python in [`examples/`](examples) and renders in 3–6 seconds on a mid-range GPU.
-Full-quality 1080p60 files are attached to the [latest release](https://github.com/MusicMaster4/tamba/releases/latest).
+Every clip below is ~40 lines in [`examples/`](examples). Full-quality 1080p60 files are attached to the
+[latest release](https://github.com/MusicMaster4/tamba/releases/latest).
 
 | | |
 |---|---|
@@ -46,10 +65,11 @@ Full-quality 1080p60 files are attached to the [latest release](https://github.c
 ```bash
 git clone https://github.com/MusicMaster4/tamba && cd tamba
 pip install -e .
+python -m tamba doctor        # reports GPU, ffmpeg, encoder, fonts
 ```
 
 Python 3.10+ and `ffmpeg` on the PATH (or `pip install imageio-ffmpeg`). An OpenGL 3.3 GPU is used when present
-(any vendor); NVIDIA cards also encode with NVENC. Without a GPU everything still works on the CPU, just slower.
+(any vendor); NVIDIA cards also encode with NVENC. Without a GPU everything still renders on the CPU.
 Fonts and 2,000+ icons are bundled — no LaTeX, no browser, no network needed.
 
 ## For AI agents
@@ -59,21 +79,21 @@ idea, not on plumbing:
 
 | Instead of… | tamba gives you |
 |---|---|
+| writing layout and timing code | stories: data + narration lines, 5–10 lines per chapter |
+| rendering and viewing frames to find layout bugs | every `render` ends with a text report of off-frame / overlapping text and timing overruns |
+| guessing what happens when | `python -m tamba check file.py --timeline` — the whole video as a few lines of text |
+| viewing many frames | `python -m tamba sheet file.py -n 6` — one contact-sheet image |
 | reading source to find an API | `python -m tamba api PieChart` — signature, docstring, methods |
-| rendering and viewing frames to find layout bugs | `python -m tamba check file.py` — a text report of off-frame / overlapping text and timing |
-| viewing many frames | `python -m tamba sheet file.py -n 6` — one contact-sheet image of the whole video |
-| writing boilerplate | `python -m tamba new name --template pie` — ten runnable starting points |
-| hand-tuning motion | `node.enter("rise")`, `text.enter("mask")`, `chart.enter()`, `pie.highlight("A")` |
+| writing boilerplate | `python -m tamba new name --template story` — eleven runnable starting points |
+| hand-tuning motion | `node.enter("rise")`, `text.enter("mask")`, `chart.enter()`, `pie.highlight("A")`, `morph(a, b)` |
 | inventing a colour scheme | `palette = "ember"` — every chart, gradient and accent follows |
-| guessing names | errors list the valid options; `python -m tamba list presets\|palettes\|fonts\|icons <word>` |
-
-Typical loop: `new` → edit → `check` → (`sheet` if unsure) → `render`.
+| debugging the environment | `python -m tamba doctor`; errors list the valid options |
 
 ## What is in the box
 
 - **Shapes** — circle, rect, line, arrow, arc, sector, polygon, star, curve, SVG path, brace, 2,000+ line icons, images; fills, strokes, gradients, dashes, glow, draw-on.
-- **Text** — HarfBuzz-shaped and kerned; every glyph is a vector shape, so text animates per character, word or line. Inline markup (`**bold**`, `[colour](accent)`), counters, math (`Math(r"\int_0^1 x^2\,dx")`, no LaTeX install), syntax-highlighted code.
-- **Motion** — 30+ entrance / exit presets, tweens on any property, staggering, morphing between arbitrary shapes, per-frame updaters, a 2D camera.
+- **Text** — HarfBuzz-shaped and kerned; every glyph is a vector shape, so text animates per character, word or line. Inline markup, counters, math (`Math(r"\int_0^1 x^2\,dx")`, no LaTeX install), syntax-highlighted code.
+- **Motion** — 30+ entrance / exit presets, tweens on any property, staggering (in order, from the centre, random), morphing between arbitrary shapes, glyph-matching rewrites between formulas, pen heads on lines being drawn, fading trails, per-frame updaters, a 2D camera.
 - **Charts** — bars (with re-ranking), ring / pie with highlights, lines, timelines, tables, axes with plots, areas, tangents and Riemann sums.
 - **Generative** — `Surface` (animated 3D wireframes) and `Points` (tens of thousands of dots or one long 3D curve per frame, drawn by an instanced shader).
 - **Palettes** — six curated colour ramps; one line switches the whole video.
@@ -81,31 +101,26 @@ Typical loop: `new` → edit → `check` → (`sheet` if unsure) → `render`.
 
 ## Speed
 
-Skia draws on the GPU into a framebuffer tamba owns; unchanged parts of the scene are replayed from cached
-display lists; frames are converted to NV12 in a shader and read back asynchronously; ffmpeg only has to encode.
+- Skia draws on the GPU into a framebuffer tamba owns; unchanged parts of a scene replay from cached display lists.
+- Dense line work and particles go through one instanced draw call instead of CPU tessellation.
+- Frames are converted to NV12 in a shader and read back asynchronously, so ffmpeg only encodes.
+- Renders of 10 s or more are split across three worker processes; math outlines and font metadata are cached on disk.
 
-| 15 s @ 1080p60 (900 frames), RTX 3070 | render time |
-|---|---|
-| Kinetic type | 2.6 s |
-| Ring chart | 3.4 s |
-| Bar race | 3.7 s |
-| Lorenz attractor (14k segments / frame) | 3.8 s |
-| Abstract function (8.7k segments / frame) | 4.2 s |
-| Neural network | 5.1 s |
-
-`-q draft` (540p30) is several times faster again for iteration; `-q 4k` for delivery.
+A 15-second 1080p60 scene (900 frames) renders in roughly 2–5 seconds on an RTX 3070; `-q draft` (540p30) takes
+about a second. On a machine with no GPU the same draft takes around 5 seconds.
 
 ## CLI
 
 ```
-python -m tamba render FILE [Scene]  -q draft|low|hd|2k|4k  --fps N  -o out.mp4  --cpu
+python -m tamba render FILE [Scene]  -q draft|low|hd|2k|4k  --fps N  -o out.mp4  --join  --cpu  --workers N
+python -m tamba check  FILE [--timeline]    layout / timing lint as text
+python -m tamba sheet  FILE -n 8            contact sheet (one image)
 python -m tamba frame  FILE -t 4.2          one PNG
-python -m tamba sheet  FILE -n 8            contact sheet
-python -m tamba check  FILE                 layout / timing lint (text)
 python -m tamba new    NAME --template T    scaffold
-python -m tamba list   presets|eases|colors|palettes|fonts|icons|templates
 python -m tamba api    [Name]               reference
+python -m tamba list   presets|eases|colors|palettes|fonts|icons|templates
 python -m tamba font   add "Family Name"    fetch a Google Font into ./fonts
+python -m tamba doctor                      environment report
 ```
 
 ## Credits

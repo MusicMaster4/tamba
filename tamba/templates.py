@@ -7,6 +7,27 @@ import re
 _HEAD = "from tamba import *\n\n\n"
 
 TEMPLATES = {
+    "story": ("three stories joined into one video (least code): render with --join", '''class Opening(NumberStory):
+    duration = 7
+    palette = "ember"
+    value, fmt, label = 1234, "{{:,.0f}}", "what this number is"
+    intro = "One line that sets up the video."
+
+
+class Breakdown(PieStory):
+    duration = 12
+    palette = "ember"
+    intro = "What the whole is made of."
+    data = {{"A": 40, "B": 30, "C": 20, "D": 10}}
+    beats = [("A", "[A](accent2) is the largest part."), ("D", "[D](accent2) is the smallest.")]
+
+
+class {cls}(QuoteStory):
+    duration = 8
+    palette = "paper"
+    text = "A closing thought worth remembering."
+    highlight = "worth remembering"
+'''),
     "blank": ("empty 15s scene with one narration line", '''class {cls}(Scene):
     duration = 15
     palette = "aurora"

@@ -27,6 +27,8 @@ from .icons import Icon, find_icons
 from .morph import morph, Morph
 from .code import Code
 from .particles import Points, project
+from .motion import Rewrite, rewrite, Pen, Trail
+from .stories import (Story, PieStory, BarStory, LineStory, PlotStory, TimelineStory, NumberStory, QuoteStory)
 from .ui import (Footer, Box, Pill, connect, Legend, Stat, CountUp, ProgressRing, ProgressBar, underline,
                  strike, outline, marker, callout, DotGrid, GridLines, Glow)
 from .charts import Axes, BarChart, PieChart, LineChart, Timeline, Table, Surface, nice_range
@@ -36,4 +38,4 @@ import math
 import numpy as np
 
 PI = math.pi
-__version__ = "0.1.0"
+__version__ = "0.2.0"

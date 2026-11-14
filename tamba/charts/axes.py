@@ -8,6 +8,7 @@ import skia
 
 from .. import color as C
 from ..anim import Par, From, Draw
+from ..motion import Pen
 from ..node import Group, UP, DOWN, LEFT, RIGHT, UR, CENTER
 from ..shapes import Shape, P, Line, Arrow, Circle, Rect, _poly
 from ..text import Text, compact
@@ -381,6 +382,7 @@ class Axes(Group):
                 continue
             if isinstance(c, Plot):
                 an.append(Draw(c, dur=1.3, delay=t0))
+                an.append(Pen(c, dur=1.3, delay=t0, host=self.over))
                 t0 += 0.25
             else:
                 an.append(From(c, opacity=0, dur=0.7, delay=t0 + 0.2))

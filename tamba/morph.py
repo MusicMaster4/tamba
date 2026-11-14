@@ -150,5 +150,15 @@ def _fixed(n):
     return False
 
 
-def morph(a, b, dur=1.0, ease=None, delay=0.0):
+def _texty(n):
+    from .mathtex import Math
+    return n.is_text or isinstance(n, Math)
+
+
+def morph(a, b, dur=1.0, ease=None, delay=0.0, match=None):
+    """Turn node a into node b. Text / Math pairs keep the glyphs they share and cross-fade the rest
+    (match=False forces a pure shape morph; match=True forces glyph matching)."""
+    if match or (match is None and _texty(a) and _texty(b)):
+        from .motion import Rewrite
+        return Rewrite(a, b, dur=dur, ease=ease, delay=delay)
     return Morph(a, b, dur=dur, ease=ease, delay=delay)

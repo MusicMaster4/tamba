@@ -19,7 +19,7 @@ class NeuralNetwork(Scene):
         wires = Group(*[ln for e in edges for ln in e.values()])
         wires.z = -1
 
-        self.play(*[l.enter("pop", lag=0.04) for l in layers], lag=0.12)
+        self.play(*[l.enter("pop", lag=0.05, order="center") for l in layers], lag=0.12)
         self.play(wires.enter("draw", dur=0.6, lag=0.004),
                   self.caption("A network turns numbers into a decision, one layer at a time."))
 

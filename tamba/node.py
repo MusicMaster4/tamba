@@ -21,6 +21,7 @@ UL, UR, DL, DR = UP + LEFT, UP + RIGHT, DOWN + LEFT, DOWN + RIGHT
 
 
 EPOCH = [0]   # bumped once per drawn frame; nodes stamp it when they change
+UPDATERS = {}  # id -> node, for every node with an always() function (so frames never walk the whole tree)
 
 
 class Frame:
@@ -219,6 +220,8 @@ class Node:
         new.__dict__ = dict(self.__dict__)
         new.parent = None
         new._updaters = list(self._updaters)
+        if new._updaters:
+            UPDATERS[id(new)] = new
         new.children = []
         for c in self.children:
             cc = c.copy()
@@ -413,23 +416,25 @@ class Node:
         n = len([p for p in inspect.signature(fn).parameters.values()
                  if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)])
         self._updaters.append((fn, max(1, min(3, n))))
+        UPDATERS[id(self)] = self
         return self
 
     def clear_always(self):
         self._updaters.clear()
+        UPDATERS.pop(id(self), None)
         return self
 
     def _update(self, t, dt):
         for fn, n in self._updaters:
             fn(*((self, t, dt)[:n]))
-        for c in tuple(self.children):
-            c._update(t, dt)
 
     # ------------------------------------------------------------ animation entry points
     def to(self, dur=0.6, ease=None, delay=0.0, **props):
         """Tween properties: node.to(x=200, opacity=0.5, fill="red", dur=0.8)."""
         from .anim import Tween
-        return Tween(self, props, dur=dur, ease=ease, delay=delay)
+        a = Tween(self, props, dur=dur, ease=ease, delay=delay)
+        a._desc = f"{_label(self)}.to({', '.join(props)})"
+        return a
 
     def animate(self, dur=0.6, ease=None, delay=0.0):
         """Tween the result of layout calls: node.animate(0.8).next_to(other, DOWN).set(fill=RED)."""
@@ -439,11 +444,15 @@ class Node:
     def enter(self, preset=None, **kw):
         """Entrance animation. See PRESETS in AGENTS.md (rise, fade, pop, draw, blur, wipe ...)."""
         from .presets import enter
-        return enter(self, preset, **kw)
+        a = enter(self, preset, **kw)
+        a._desc = f"{_label(self)}.enter({preset or ''})"
+        return a
 
     def exit(self, preset=None, **kw):
         from .presets import exit_
-        return exit_(self, preset, **kw)
+        a = exit_(self, preset, **kw)
+        a._desc = f"{_label(self)}.exit({preset or ''})"
+        return a
 
     def pulse(self, scale=1.12, dur=0.5, **kw):
         from .presets import pulse
@@ -521,7 +530,12 @@ class Node:
             if self.flatten:
                 p.setAlphaf(a)
                 a = 1.0
-            canvas.saveLayer(None, p)
+            # a tight layer (content + blur spread) instead of the whole frame: far cheaper, above all on CPU
+            lb = self._local_bounds()
+            if lb is not None:
+                m = 3.0 * self.blur + 12.0 + (self.reveal is None and 40.0 or 0.0)
+                lb = skia.Rect.MakeLTRB(lb.left() - m, lb.top() - m, lb.right() + m, lb.bottom() + m)
+            canvas.saveLayer(lb, p)
         self._paint(canvas, a, rc)
         ch = self.children
         if ch:
@@ -533,6 +547,14 @@ class Node:
 
     def __repr__(self):
         return f"<{type(self).__name__}{' ' + self.name if self.name else ''}>"
+
+
+def _label(n):
+    s = getattr(n, "plain", None)
+    if s:
+        s = s.replace(chr(10), " ")
+        return '"' + (s if len(s) <= 22 else s[:20] + "..") + '"'
+    return n.name or type(n).__name__
 
 
 _HUGE = skia.Rect.MakeLTRB(-1e6, -1e6, 1e6, 1e6)
