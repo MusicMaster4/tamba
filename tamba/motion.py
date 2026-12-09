@@ -1,6 +1,7 @@
 """Finishing touches for motion: glyph-matching rewrites, a pen head for lines being drawn, fading trails."""
 from __future__ import annotations
 
+import math
 from collections import deque
 
 import numpy as np
@@ -214,3 +215,156 @@ def _attached(n):
     while n.parent is not None:
         n = n.parent
     return bool(n.__dict__.get("_is_root"))
+
+
+# ------------------------------------------------------------------ idle motion ("something is always moving")
+import math as _m
+
+_IDLE_CLASSES = {}
+
+
+def _idle_class(cls):
+    """A subclass whose matrix adds the idle offset on top of x / y / rotation / scale (so tweens still work)."""
+    if getattr(cls, "_is_idle", False):
+        return cls
+    sub = _IDLE_CLASSES.get(cls)
+    if sub is None:
+        def _matrix(self):
+            m = cls._matrix(self)
+            off = self.__dict__.get("_idle_off")
+            if off is not None:
+                dx, dy, dr, ds = off
+                if dr or ds:
+                    px, py = self._pivot_local()
+                    m.preTranslate(px, py)
+                    if dr:
+                        m.preRotate(-dr)
+                    if ds:
+                        m.preScale(1.0 + ds, 1.0 + ds)
+                    m.preTranslate(-px, -py)
+                if dx or dy:
+                    m.postTranslate(dx, -dy)
+            return m
+        sub = type(cls.__name__, (cls,), {"_matrix": _matrix, "_is_idle": True, "__doc__": cls.__doc__,
+                                          "__module__": cls.__module__})
+        _IDLE_CLASSES[cls] = sub
+    return sub
+
+
+def _ease01(x):
+    x = 0.0 if x < 0 else 1.0 if x > 1 else x
+    return x * x * (3 - 2 * x)
+
+
+def _idle_tick(n, t, dt):
+    d = n.__dict__
+    specs = d.get("_idle")
+    if not specs:
+        return
+    if d.get("_idle_owner") != id(n):                # a copy(): give it its own phases
+        specs = d["_idle"] = [dict(sp) for sp in specs]
+        d["_idle_owner"] = id(n)
+    dx = dy = dr = ds = 0.0
+    keep = []
+    for sp in specs:
+        if sp["t0"] is None:
+            sp["t0"] = t
+            if sp["ph"] is None:                     # phase from where the node is: neighbours never move in
+                c = n.center                         # lockstep, and every render process agrees
+                sp["ph"] = sp["ph0"] = (math.sin(c[0] * 12.9898 + c[1] * 78.233 + sp["seed"]) * 43758.5453) % _m.tau
+        env = _ease01((t - sp["t0"]) / sp["ramp"])
+        if sp.get("stop") is not None:
+            if sp["stop"] < 0:
+                sp["stop"] = t
+            env *= 1.0 - _ease01((t - sp["stop"]) / sp["out"])
+            if env <= 0.0:
+                if sp["kind"] == "spin":
+                    n.rotation += sp["ang"]
+                elif sp["kind"] == "orbit" and "last" in sp:
+                    n.shift(*sp["last"])
+                continue
+        keep.append(sp)
+        k = sp["kind"]
+        if k == "spin":
+            sp["ang"] += dt * 360.0 / sp["period"] * env * sp["dir"]
+            dr += sp["ang"]
+            continue
+        sp["ph"] += dt * _m.tau / sp["period"]
+        ph = sp["ph"]
+        if k == "float":
+            a = sp["amp"] * env
+            dy += a * _m.sin(ph)
+            dx += a * 0.4 * _m.sin(ph * 0.618 + 1.3)
+            dr += sp["tilt"] * env * _m.sin(ph * 0.8 + 0.5)
+        elif k == "breathe":
+            ds += sp["amp"] * env * _m.sin(ph)
+        elif k == "sway":
+            dr += sp["amp"] * env * _m.sin(ph)
+        elif k == "orbit":
+            c = sp["center"]
+            c = np.asarray(c.center if isinstance(c, Node) else c, dtype=float)
+            base = sp.setdefault("base", np.asarray(n.center, dtype=float) - np.asarray(d.get("_idle_off", (0, 0, 0, 0))[:2]))
+            r = base - c
+            sp["ang"] += dt * _m.tau / sp["period"] * env * sp["dir"]
+            ang = sp["ang"]
+            ca, sa = _m.cos(ang), _m.sin(ang)
+            q = np.array([r[0] * ca - r[1] * sa, r[0] * sa + r[1] * ca])
+            off = (q - r) * np.array([1.0, sp["squash"]])
+            sp["last"] = (float(off[0]), float(off[1]))
+            dx += float(off[0])
+            dy += float(off[1])
+            if sp["turn"]:
+                dr += _m.degrees(ang)
+    d["_idle"] = keep
+    d["_idle_off"] = (dx, dy, dr, ds)
+    n._mark()
+
+
+def idle(node, kind, period, ramp=0.8, **spec):
+    """Attach a looping idle motion to a node (it composes with tweens and layout). Returns the node."""
+    if not node.__dict__.get("_idle"):
+        node.__dict__["_idle"] = []
+        node.__dict__["_idle_owner"] = id(node)
+    if not getattr(type(node), "_is_idle", False):
+        object.__setattr__(node, "__class__", _idle_class(type(node)))
+    if not node.__dict__.get("_idle_on"):
+        node.__dict__["_idle_on"] = True
+        node.always(_idle_tick)
+    k = len(node.__dict__["_idle"])
+    node.__dict__["_idle"].append(dict(kind=kind, period=float(period), ramp=max(1e-3, ramp), t0=None,
+                                       ph=None, ph0=0.0, seed=k * 1.7, ang=0.0, stop=None, out=0.6, **spec))
+    return node
+
+
+def float_(node, amp=10.0, period=4.0, tilt=0.0):
+    """Gentle hovering drift (vertical bob + slower sideways sway). node.float(amp=12, period=5)."""
+    return idle(node, "float", period, amp=float(amp), tilt=float(tilt))
+
+
+def breathe(node, amount=0.04, period=3.0):
+    """Slow scale in and out by +-amount: node.breathe(0.05)."""
+    return idle(node, "breathe", period, amp=float(amount))
+
+
+def sway(node, deg=4.0, period=4.0):
+    """Rock back and forth by +-deg degrees around the pivot."""
+    return idle(node, "sway", period, amp=float(deg))
+
+
+def spin(node, period=8.0):
+    """Turn continuously, one turn per `period` seconds (negative = clockwise)."""
+    return idle(node, "spin", abs(period) or 1.0, dir=-1.0 if period < 0 else 1.0)
+
+
+def orbit(node, center=(0, 0), period=8.0, squash=1.0, turn=False, clockwise=False):
+    """Circle around a point or node (radius = current distance). squash<1 flattens it into an ellipse."""
+    return idle(node, "orbit", period, center=center, squash=float(squash), turn=bool(turn),
+                dir=-1.0 if clockwise else 1.0)
+
+
+def still(node, dur=0.6):
+    """Ease every idle motion on this node to a stop."""
+    for sp in node.__dict__.get("_idle") or ():
+        if sp["stop"] is None:
+            sp["stop"], sp["out"] = -1.0, max(1e-3, dur)
+    return node

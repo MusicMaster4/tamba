@@ -92,13 +92,17 @@ def _to_path(verts, codes, k, ox=0.0, oy=0.0):
 
 
 class Math(Group):
-    """Math(tex, ...more tex parts, size=64, color=FG). .parts[i] / .part("b^2") select sub-expressions; .glyphs lists all."""
+    """Math(tex, ...more tex parts, size=64, color=FG). .parts[i] / .part("b^2") select sub-expressions; .glyphs lists all.
+
+    eq.highlight("b^2", color=ACCENT2) colours a part and fades the rest back; eq.reset() undoes it.
+    """
 
     def __init__(self, *tex, size=64.0, color=None, **kw):
         super().__init__()
         self.tex = list(tex)
         self.size = size
         col = color if color is not None else C.FG
+        self._base = col
         full = " ".join(self.tex)
         info, gmap, rects = _parse(full)
         k = size / 100.0
@@ -149,14 +153,38 @@ class Math(Group):
 
     @color.setter
     def color(self, c):
+        self.__dict__["_base"] = c
         for g in self.glyphs:
             g.fill = c
 
     def part(self, tex, nth=0):
+        """Glyphs of one part: eq.part("b^2") (the nth time it occurs) or eq.part(2) by position."""
+        if isinstance(tex, int):
+            return self.parts[tex]
         idx = [i for i, t in enumerate(self.tex) if t == tex]
         if len(idx) <= nth:
             raise ValueError(f"{tex!r} is not one of the parts {self.tex}")
         return self.parts[idx[nth]]
+
+    def highlight(self, *parts, color=None, dim=0.3, dur=0.5):
+        """Colour some parts and fade the rest back: eq.highlight("b^2"), eq.highlight(0, 4, color=ACCENT2)."""
+        from .anim import Par
+        sel = {id(g) for p in parts for g in self.part(p).children}
+        col = color if color is not None else C.ACCENT
+        an = []
+        for g in self.glyphs:
+            if id(g) in sel:
+                an.append(g.to(fill=col, opacity=1.0, dur=dur))
+            else:
+                an.append(g.to(fill=self._base, opacity=dim, dur=dur))
+        p = Par(*an)
+        p._desc = f"Math.highlight({', '.join(map(str, parts))})"
+        return p
+
+    def reset(self, dur=0.5):
+        """Undo highlight(): every glyph back to the base colour, fully visible."""
+        from .anim import Par
+        return Par(*[g.to(fill=self._base, opacity=1.0, dur=dur) for g in self.glyphs])
 
     def _after_copy(self, src):
         self.glyphs = list(self.children)

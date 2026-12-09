@@ -96,7 +96,8 @@ class Node:
             visible=True,
             pivot=None,        # None = centre of own bounds; or (x, y) local
             reveal=None,       # (x0, y0, x1, y1) fractions of own bounds that stay visible
-            clip=None,         # skia.Rect in local space
+            clip=None,         # skia.Rect in local space, or a Shape (scene coords): draw only inside it
+            mask=None,         # any node (scene coords): its alpha masks this one (soft edges, gradient fades)
             flatten=False,     # True = fade as one image (no see-through overlaps)
             blend=None,        # "add" | "screen" | "multiply" ...
             fixed=False,       # True = ignore the camera (HUD / titles)
@@ -470,6 +471,52 @@ class Node:
         from .presets import flash
         return flash(self, color=color, dur=dur, **kw)
 
+    def ripple(self, color=None, rings=2, spread=70.0, **kw):
+        """Animation: thin rings expand from the outline and fade (a 'ping')."""
+        from .presets import ripple
+        return ripple(self, color=color, rings=rings, spread=spread, **kw)
+
+    def trace(self, color=None, dur=1.4, **kw):
+        """Animation: a bright comet runs once around the outline (keep=True leaves it drawn)."""
+        from .presets import trace
+        return trace(self, color=color, dur=dur, **kw)
+
+    def spotlight(self, dim=0.18, dur=0.6, **kw):
+        """Animation: dim everything else on screen; spotlight() (the function) with no nodes restores."""
+        from .presets import spotlight
+        return spotlight(self, dim=dim, dur=dur, **kw)
+
+    # idle loops: start now, run until .still(); chainable, they compose with tweens and layout
+    def float(self, amp=10.0, period=4.0, tilt=0.0):
+        """Idle: gentle hovering drift until .still(). Returns the node."""
+        from .motion import float_
+        return float_(self, amp=amp, period=period, tilt=tilt)
+
+    def breathe(self, amount=0.04, period=3.0):
+        """Idle: slow scale in and out by +-amount. Returns the node."""
+        from .motion import breathe
+        return breathe(self, amount=amount, period=period)
+
+    def sway(self, deg=4.0, period=4.0):
+        """Idle: rock by +-deg degrees. Returns the node."""
+        from .motion import sway
+        return sway(self, deg=deg, period=period)
+
+    def spin(self, period=8.0):
+        """Idle: turn continuously, one turn per period seconds (negative = clockwise). Returns the node."""
+        from .motion import spin
+        return spin(self, period=period)
+
+    def orbit(self, center=(0, 0), period=8.0, squash=1.0, turn=False, clockwise=False):
+        """Idle: circle a point / node at the current distance (squash<1 = ellipse). Returns the node."""
+        from .motion import orbit
+        return orbit(self, center=center, period=period, squash=squash, turn=turn, clockwise=clockwise)
+
+    def still(self, dur=0.6):
+        """Ease every idle loop on this node to a stop. Returns the node."""
+        from .motion import still
+        return still(self, dur=dur)
+
     # ------------------------------------------------------------ drawing
     def _paint(self, canvas, alpha, rc):
         pass
@@ -482,7 +529,7 @@ class Node:
             return
         d = self.__dict__
         e = EPOCH[0]
-        if d["_ch"] < d["_rv"] and not self._live:
+        if d["_ch"] < d["_rv"] and not self._live and not _mask_moved(d):
             # unchanged since it was last drawn: replay (or record) a cached picture, skipping all Python work
             pic = d["_pic"]
             if pic is not None and d["_pa"] == a:
@@ -512,7 +559,10 @@ class Node:
         n = canvas.save()
         canvas.concat(self._matrix())
         if self.clip is not None:
-            canvas.clipRect(self.clip, skia.ClipOp.kIntersect, True)
+            if isinstance(self.clip, Node):
+                _clip_to(canvas, self, self.clip)
+            else:
+                canvas.clipRect(self.clip, skia.ClipOp.kIntersect, True)
         if self.reveal is not None:
             b = self._local_bounds()
             if b is not None:
@@ -536,6 +586,9 @@ class Node:
                 m = 3.0 * self.blur + 12.0 + (self.reveal is None and 40.0 or 0.0)
                 lb = skia.Rect.MakeLTRB(lb.left() - m, lb.top() - m, lb.right() + m, lb.bottom() + m)
             canvas.saveLayer(lb, p)
+        mask = self.__dict__.get("mask")
+        if mask is not None:
+            canvas.saveLayer(None, None)
         self._paint(canvas, a, rc)
         ch = self.children
         if ch:
@@ -543,6 +596,8 @@ class Node:
                 ch = sorted(ch, key=_zkey)
             for c in ch:
                 c._render(canvas, a, rc)
+        if mask is not None:
+            _apply_mask(canvas, self, mask, rc)
         canvas.restoreToCount(n)
 
     def __repr__(self):
@@ -581,6 +636,45 @@ def _invert(m):
     inv = skia.Matrix()
     ok = m.invert(inv)
     return ok, inv
+
+
+def _rel(node, other):
+    """Matrix from `other`'s parent space to `node`'s drawing space (clip / mask nodes live in scene coords)."""
+    ok, inv = _invert(node._world())
+    return skia.Matrix.Concat(inv, other._parent_world())
+
+
+def _clip_to(canvas, node, shape):
+    m = skia.Matrix.Concat(_rel(node, shape), shape._matrix())
+    path = getattr(shape, "path", None)
+    if path is None:
+        b = shape._local_bounds()
+        path = skia.Path()
+        if b is not None:
+            path.addRect(b)
+    out = skia.Path()
+    path.transform(m, out)
+    canvas.clipPath(out, skia.ClipOp.kIntersect, True)
+
+
+def _apply_mask(canvas, node, mask, rc):
+    """Keep what was drawn since the matching saveLayer only where `mask` is opaque (DstIn)."""
+    canvas.save()
+    canvas.concat(_rel(node, mask))
+    canvas.saveLayer(None, skia.Paint(BlendMode=skia.BlendMode.kDstIn))
+    mask._render(canvas, 1.0, rc)
+    canvas.restore()
+    canvas.restore()
+
+
+def _mask_moved(d):
+    """True when a clip / mask node changed since this node was last drawn (its cached picture is stale)."""
+    rv = d["_rv"]
+    for k in ("clip", "mask"):
+        m = d.get(k)
+        if m is not None and isinstance(m, Node) and (m._live or not m.__dict__["_ch"] < rv):
+            return True
+    return False
 
 
 def _unit(d):

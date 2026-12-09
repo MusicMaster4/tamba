@@ -16,8 +16,9 @@ import skia
 
 from .scene import RC, Scene
 
-QUALITY = {  # name -> (output height, fps or None=scene fps)
-    "draft": (540, 30), "low": (720, 30), "hd": (1080, None), "2k": (1440, None), "4k": (2160, None),
+QUALITY = {  # name -> (output height, fps or None=scene fps, default motion-blur shutter)
+    "draft": (540, 30, 0.0), "low": (720, 30, 0.0), "hd": (1080, None, 0.5), "2k": (1440, None, 0.5),
+    "4k": (2160, None, 0.5),
 }
 _gl = {"ctx": None, "gr": None, "tried": False, "name": "cpu"}
 
@@ -44,7 +45,12 @@ def _gpu():
 
 
 class Target:
-    """A drawing surface of w x h pixels (GPU framebuffer when possible, CPU raster otherwise)."""
+    """A drawing surface of w x h pixels (GPU framebuffer when possible, CPU raster otherwise).
+
+    On the GPU, Skia draws into a half-float (RGBA16F) framebuffer, so soft glows and gradients keep more than
+    8 bits until the very end; the RGB -> NV12 shader then dithers once (a static, encoder-friendly pattern)
+    instead of letting every soft edge band. Motion blur sums sub-frames into a float accumulator (accumulate()).
+    """
 
     def __init__(self, w, h, gpu=True):
         self.w, self.h = int(w), int(h)
@@ -52,16 +58,22 @@ class Target:
         self.gpu = False
         self.gl = None
         self.surface = None
+        self.acc = None
+        self.nacc = 0
         gr = _gpu() if gpu else None
         if gr is not None:
             try:
                 ctx = _gl["ctx"]
-                self.tex = ctx.texture((self.w, self.h), 4)
-                self.fbo = ctx.framebuffer([self.tex])
-                brt = skia.GrBackendRenderTarget(self.w, self.h, 0, 0, skia.GrGLFramebufferInfo(self.fbo.glo, 0x8058))
-                gr.resetContext()
-                self.surface = skia.Surface.MakeFromBackendRenderTarget(
-                    gr, brt, skia.kTopLeft_GrSurfaceOrigin, skia.kRGBA_8888_ColorType, None)
+                self.surface = None
+                for dtype, glfmt, ct in (("f2", 0x881A, skia.kRGBA_F16_ColorType), ("f1", 0x8058, skia.kRGBA_8888_ColorType)):
+                    self.tex = ctx.texture((self.w, self.h), 4, dtype=dtype)
+                    self.fbo = ctx.framebuffer([self.tex])
+                    brt = skia.GrBackendRenderTarget(self.w, self.h, 0, 0, skia.GrGLFramebufferInfo(self.fbo.glo, glfmt))
+                    gr.resetContext()
+                    self.surface = skia.Surface.MakeFromBackendRenderTarget(gr, brt, skia.kTopLeft_GrSurfaceOrigin, ct, None)
+                    if self.surface is not None:
+                        self.dtype = dtype
+                        break
                 if self.surface is None:
                     raise RuntimeError("could not wrap framebuffer")
                 # RGB -> NV12 (BT.709, video range) happens in a shader, so only 1.5 bytes / pixel leave the GPU
@@ -69,8 +81,10 @@ class Target:
                 self.yuv = ctx.framebuffer([ctx.texture((self.w, self.h * 3 // 2), 1)])
                 self.conv = ctx.program(vertex_shader=_NV12_VS, fragment_shader=_NV12_FS)
                 self.conv["H"].value = self.h
-                self.quad = ctx.vertex_array(
-                    self.conv, [(ctx.buffer(np.array([-1, -1, 1, -1, -1, 1, 1, 1], dtype="f4").tobytes()), "2f", "p")])
+                vbo = ctx.buffer(np.array([-1, -1, 1, -1, -1, 1, 1, 1], dtype="f4").tobytes())
+                self.quad = ctx.vertex_array(self.conv, [(vbo, "2f", "p")])
+                self.add = ctx.program(vertex_shader=_NV12_VS, fragment_shader=_ACC_FS)
+                self.addq = ctx.vertex_array(self.add, [(vbo, "2f", "p")])
                 # two pixel-pack buffers: read-back of frame N overlaps the CPU work of frame N+1
                 self.pbo = [ctx.buffer(reserve=self.w * self.h * 3 // 2) for _ in range(2)]
                 self.pi = 0
@@ -88,23 +102,58 @@ class Target:
             self.pix = "rgba"
         self.canvas = self.surface.getCanvas()
 
-    def submit(self):
-        """Finish the frame just drawn and start its (asynchronous) read-back."""
+    def accumulate(self, first):
+        """Add the frame just drawn to the motion-blur accumulator (first=True starts a new exposure)."""
+        if first:
+            self.nacc = 0
+        self.nacc += 1
+        if self.gpu:
+            import moderngl
+            if self.acc is None:
+                self.acc = self.ctx.framebuffer([self.ctx.texture((self.w, self.h), 4, dtype="f4")])
+            self.surface.flushAndSubmit()
+            self.acc.use()
+            if first:
+                self.acc.clear(0.0, 0.0, 0.0, 0.0)
+            self.ctx.disable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
+            self.ctx.enable(moderngl.BLEND)
+            self.ctx.blend_equation = moderngl.FUNC_ADD
+            self.ctx.blend_func = (moderngl.ONE, moderngl.ONE)
+            self.tex.use(0)
+            self.addq.render(moderngl.TRIANGLE_STRIP)
+            self.ctx.disable(moderngl.BLEND)
+            self.gr.resetContext()
+        else:
+            buf = np.empty((self.h, self.w, 4), dtype=np.uint8)
+            self.surface.readPixels(skia.Pixmap(self.info, buf, self.w * 4))
+            if first or self.acc is None:
+                self.acc = buf.astype(np.float32)
+            else:
+                self.acc += buf
+
+    def submit(self, blurred=False):
+        """Finish the frame just drawn (or the accumulated exposure) and start its (asynchronous) read-back."""
         if self.gpu:
             import moderngl
             self.surface.flushAndSubmit()
             self.yuv.use()
             self.ctx.disable(moderngl.BLEND | moderngl.DEPTH_TEST | moderngl.CULL_FACE)
-            self.tex.use(0)
+            (self.acc.color_attachments[0] if blurred else self.tex).use(0)
+            self.conv["gain"].value = 1.0 / self.nacc if blurred else 1.0
             self.quad.render(moderngl.TRIANGLE_STRIP)
             self.pi ^= 1
             self.yuv.read_into(self.pbo[self.pi], components=1, alignment=1)
             self.gr.resetContext()
+        else:
+            self.blurred = blurred
 
     def fetch(self):
         """The last submitted frame as bytes, in the layout named by .pix (nv12 on GPU, rgba on CPU)."""
         if self.gpu:
             return self.pbo[self.pi].read()
+        if getattr(self, "blurred", False):
+            v = self.acc * (1.0 / self.nacc) + _dither_cpu(self.h, self.w)
+            return np.clip(v, 0, 255).astype(np.uint8).tobytes()
         buf = np.empty((self.h, self.w, 4), dtype=np.uint8)
         self.surface.readPixels(skia.Pixmap(self.info, buf, self.w * 4))
         return buf.tobytes()
@@ -113,10 +162,27 @@ class Target:
         """The current contents as a CPU-backed skia.Image."""
         if self.gpu:
             self.surface.flushAndSubmit()
-            data = self.fbo.read(components=4, alignment=1)
+            if self.dtype == "f2":
+                px = np.frombuffer(self.fbo.read(components=4, alignment=1, dtype="f2"), dtype=np.float16)
+                data = (np.clip(px.astype(np.float32), 0, 1) * 255 + 0.5).astype(np.uint8).tobytes()
+            else:
+                data = self.fbo.read(components=4, alignment=1)
             self.gr.resetContext()
             return skia.Image.frombytes(data, (self.w, self.h), skia.kRGBA_8888_ColorType)
         return self.surface.makeImageSnapshot()
+
+
+_DCPU = {}
+
+
+def _dither_cpu(h, w):
+    d = _DCPU.get((h, w))
+    if d is None:
+        y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+        n = np.modf(52.9829189 * np.modf(0.06711056 * x + 0.00583715 * y)[0])[0]
+        d = _DCPU[(h, w)] = np.repeat((n * 0.85 + 0.075)[:, :, None], 4, axis=2).astype(np.float32)
+        d[:, :, 3] = 0.5
+    return d
 
 
 _NV12_VS = """
@@ -124,23 +190,36 @@ _NV12_VS = """
 in vec2 p;
 void main() { gl_Position = vec4(p, 0.0, 1.0); }
 """
+_ACC_FS = """
+#version 330
+uniform sampler2D src;
+out vec4 o;
+void main() { o = texelFetch(src, ivec2(gl_FragCoord.xy), 0); }
+"""
+# Interleaved-gradient-noise dither (static, so the encoder sees no extra motion), amplitude 0.85 LSB: it melts
+# 8-bit bands in glows and gradients but leaves values that sit on a code (a flat #151515) untouched.
 _NV12_FS = """
 #version 330
 uniform sampler2D src;
 uniform int H;
+uniform float gain;
 out float o;
 const vec3 KY = vec3(0.2126, 0.7152, 0.0722);
+float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+float q(float v, vec2 p) { return (v + (ign(p) - 0.5) * 0.85) / 255.0; }
 void main() {
     ivec2 c = ivec2(gl_FragCoord.xy);
     if (c.y < H) {
-        o = (16.0 + 219.0 * dot(texelFetch(src, c, 0).rgb, KY)) / 255.0;
+        vec3 v = clamp(texelFetch(src, c, 0).rgb * gain, 0.0, 1.0);
+        o = q(16.0 + 219.0 * dot(v, KY), vec2(c));
     } else {
         ivec2 b = ivec2(c.x & ~1, (c.y - H) * 2);
-        vec3 v = (texelFetch(src, b, 0).rgb + texelFetch(src, b + ivec2(1, 0), 0).rgb
-                  + texelFetch(src, b + ivec2(0, 1), 0).rgb + texelFetch(src, b + ivec2(1, 1), 0).rgb) * 0.25;
+        vec3 v = clamp((texelFetch(src, b, 0).rgb + texelFetch(src, b + ivec2(1, 0), 0).rgb
+                  + texelFetch(src, b + ivec2(0, 1), 0).rgb + texelFetch(src, b + ivec2(1, 1), 0).rgb) * 0.25 * gain,
+                  0.0, 1.0);
         float y = dot(v, KY);
-        o = (c.x & 1) == 0 ? (128.0 + 224.0 * (v.b - y) / 1.8556) / 255.0
-                           : (128.0 + 224.0 * (v.r - y) / 1.5748) / 255.0;
+        o = (c.x & 1) == 0 ? q(128.0 + 224.0 * (v.b - y) / 1.8556, vec2(c) + vec2(13.0, 7.0))
+                           : q(128.0 + 224.0 * (v.r - y) / 1.5748, vec2(c) + vec2(29.0, 41.0));
     }
 }
 """
@@ -183,6 +262,22 @@ def _nvenc_ok(exe):
     return ok
 
 
+def _enc_args(encoder, w, h, fps, crf=None):
+    """H.264 settings tuned for flat dark backgrounds with soft glows: adaptive quantisation that protects dark,
+    smooth areas (where banding shows first), BT.709 tags so players do not shift the colours, 4:2:0 for reach."""
+    if encoder == "nvenc":
+        # constant quality, with a ceiling so very busy scenes (dense moving line work) stay shareable
+        cap = max(8, round(28 * (w * h) / (1920 * 1080) * (fps / 60) ** 0.5))
+        args = ["-c:v", "h264_nvenc", "-preset", "p2", "-tune", "hq", "-rc", "vbr", "-cq", str(crf or 18),
+                "-b:v", "0", "-maxrate", f"{cap}M", "-bufsize", f"{cap * 2}M", "-profile:v", "high",
+                "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "10", "-bf", "2", "-rc-lookahead", "16"]
+    else:
+        args = ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf or 15), "-profile:v", "high",
+                "-tune", "animation", "-x264-params", "aq-mode=3:aq-strength=0.8"]
+    return args + ["-pix_fmt", "yuv420p", "-g", str(int(fps) * 2), "-colorspace", "bt709", "-color_primaries",
+                   "bt709", "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart"]
+
+
 class Writer:
     """Pipes raw frames to ffmpeg on a background thread."""
 
@@ -196,17 +291,7 @@ class Writer:
                "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-an"]
         if pix == "rgba":
             cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"]
-        if encoder == "nvenc":
-            # constant quality, with a ceiling so very busy scenes (dense moving line work) stay shareable
-            cap = max(8, round(26 * (w * h) / (1920 * 1080) * (fps / 60) ** 0.5))
-            cmd += ["-c:v", "h264_nvenc", "-preset", "p2", "-tune", "hq", "-rc", "vbr", "-cq", str(crf or 18),
-                    "-b:v", "0", "-maxrate", f"{cap}M", "-bufsize", f"{cap * 2}M", "-profile:v", "high",
-                    "-spatial-aq", "1", "-aq-strength", "8", "-bf", "2"]
-        else:
-            cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf or 15), "-profile:v", "high",
-                    "-tune", "animation"]
-        cmd += ["-pix_fmt", "yuv420p", "-g", str(int(fps) * 2), "-colorspace", "bt709", "-color_primaries", "bt709",
-                "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart", path]
+        cmd += _enc_args(encoder, w, h, fps, crf) + [path]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.q = queue.Queue(maxsize=6)
         self.err = None
@@ -246,12 +331,21 @@ class Writer:
 def _dims(scene_cls, quality="hd", fps=None, scale=None):
     sw, sh = scene_cls.size
     if scale is None:
-        qh, qfps = QUALITY[quality]
+        qh, qfps = QUALITY[quality][:2]
         # quality heights are for the short side
         scale = qh / min(sw, sh)
         fps = fps or qfps
     w, h = int(round(sw * scale / 2)) * 2, int(round(sh * scale / 2)) * 2
     return w, h, scale, fps
+
+
+def shutter_for(scene_cls, quality="hd", motion_blur=None):
+    """Motion-blur shutter actually used: the CLI flag, else Scene.motion_blur, else the quality's default."""
+    if motion_blur is None:
+        motion_blur = getattr(scene_cls, "motion_blur", None)
+    if motion_blur is None:
+        motion_blur = QUALITY[quality][2]
+    return max(0.0, min(1.0, float(motion_blur)))
 
 
 def _auto_workers(frames):
@@ -264,22 +358,50 @@ def _auto_workers(frames):
     return 3
 
 
-def concat(parts, out):
-    """Join mp4 files that share codec settings without re-encoding."""
+def concat(parts, out, xfade=0.0, seconds=None, encoder="auto", crf=None):
+    """Join mp4 files. xfade=0: hard cuts, no re-encode. xfade>0 (seconds): cross-fade each join (re-encodes);
+    seconds = the length of every part (needed for the fades)."""
     tmp = tempfile.mkdtemp(prefix="tamba_")
+    exe = ffmpeg_exe()
     try:
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        if xfade > 0 and len(parts) > 1 and seconds:
+            x = min(float(xfade), 0.45 * min(seconds))
+            cmd = [exe, "-y", "-hide_banner", "-loglevel", "error"]
+            for p in parts:
+                cmd += ["-i", p]
+            chain, prev, off = [], "[0:v]", 0.0
+            for k in range(1, len(parts)):
+                off += seconds[k - 1] - x
+                lab = f"[x{k}]" if k < len(parts) - 1 else "[v]"
+                chain.append(f"{prev}[{k}:v]xfade=transition=fade:duration={x:.4f}:offset={off:.4f}{lab}")
+                prev = lab
+            probe = _probe(parts[0])
+            if encoder == "auto":
+                encoder = "nvenc" if _nvenc_ok(exe) else "x264"
+            cmd += ["-filter_complex", ";".join(chain), "-map", "[v]", "-an"]
+            cmd += _enc_args(encoder, probe[0], probe[1], probe[2], crf) + [out]
+            r = subprocess.run(cmd, capture_output=True)
+            return r.returncode == 0
         lst = os.path.join(tmp, "list.txt")
         with open(lst, "w", encoding="utf-8") as f:
             f.writelines("file '" + os.path.abspath(x).replace(os.sep, "/") + "'" + chr(10) for x in parts)
-        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        r = subprocess.run([ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0",
+        r = subprocess.run([exe, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0",
                             "-i", lst, "-c", "copy", "-movflags", "+faststart", out], capture_output=True)
         return r.returncode == 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n, quiet, idle=None):
+def _probe(path):
+    """(width, height, fps) of an mp4 we wrote, read from ffmpeg's banner (no ffprobe needed)."""
+    import re
+    r = subprocess.run([ffmpeg_exe(), "-hide_banner", "-i", path], capture_output=True, text=True, errors="replace")
+    m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5}).*?([\d.]+) fps", r.stderr)
+    return (int(m.group(1)), int(m.group(2)), float(m.group(3))) if m else (1920, 1080, 60.0)
+
+
+def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n, quiet, idle=None, shutter=0.0):
     """Split the frame range over worker processes (each simulates up to its slice, draws only that), then join."""
     import inspect
     try:
@@ -299,7 +421,8 @@ def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n
         part = os.path.join(tmp, f"part{k}.mp4")
         parts.append(part)
         cmd = [sys.executable, "-m", "tamba", "render", src, scene_cls.__name__, "-q", quality, "-o", part,
-               "--range", f"{edges[k]}:{edges[k + 1]}", "--encoder", encoder, "--no-lint"]
+               "--range", f"{edges[k]}:{edges[k + 1]}", "--encoder", encoder, "--no-lint",
+               "--motion-blur", f"{shutter:g}"]
         if getattr(scene_cls, "_joined", False):
             cmd += ["--joined"]
         if fps:
@@ -332,12 +455,15 @@ def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n
 
 
 def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto", crf=None, quiet=False,
-           workers=None, frames=None, idle=None):
+           workers=None, frames=None, idle=None, motion_blur=None):
     """Render a Scene subclass to an mp4. Returns a dict of stats.
 
     workers: processes to split the work over (default: automatic, up to 4).  frames=(a, b) renders a slice.
+    motion_blur: shutter as a fraction of a frame (0.5 = 180 degrees); None = Scene.motion_blur, else on (0.5) for
+    hd / 2k / 4k and off for draft / low. Sub-frames are only spent where something moves on screen.
     """
     w, h, scale, fps_o = _dims(scene_cls, quality, fps)
+    shutter = shutter_for(scene_cls, quality, motion_blur)
     base_cls = scene_cls
     if fps_o:
         scene_cls = type(scene_cls.__name__, (scene_cls,), {"fps": fps_o})
@@ -349,12 +475,13 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
         if workers > 1:
             if n_all is None:
                 n_all = int(round(duration_of(scene_cls) * scene_cls.fps))
-            dt = _render_parallel(base_cls, out, quality, fps, gpu, encoder, crf, workers, n_all, quiet, idle)
+            dt = _render_parallel(base_cls, out, quality, fps, gpu, encoder, crf, workers, n_all, quiet, idle, shutter)
             idle = None if dt is not None else idle
             if dt is not None:
                 if not quiet:
                     print(f"OK {out}  {n_all / scene_cls.fps:.2f}s  {w}x{h}@{scene_cls.fps}  {n_all} frames in "
-                          f"{dt:.1f}s ({n_all / max(dt, 1e-9):.0f} fps, {workers} workers)")
+                          f"{dt:.1f}s ({n_all / max(dt, 1e-9):.0f} fps, {workers} workers"
+                          f"{f', blur {shutter:g}' if shutter else ''})")
                 return {"out": out, "frames": n_all, "seconds": n_all / scene_cls.fps, "size": (w, h),
                         "fps": scene_cls.fps, "elapsed": dt, "workers": workers}
     lo, hi = frames if frames is not None else (0, None)
@@ -364,16 +491,30 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
     rc = RC()
     rc.scale = scale
     rc.gl = tgt.gl
+    if shutter > 0:
+        scene._mb = (shutter, scale, max(2, int(getattr(scene, "motion_samples", 6))))
     t0 = time.perf_counter()
-    st = {"drawn": 0, "last": None, "pending": False}
+    st = {"drawn": 0, "last": None, "pending": False, "subs": 0}
 
     def flush_pending():
         st["last"] = tgt.fetch()
         st["pending"] = False
         wr.write(st["last"])
 
-    def sink(i, t, dirty):
+    def sink(i, t, dirty, k=0, n=1):
         if i < lo:
+            return
+        if n > 1:                    # one sub-frame of a motion-blurred exposure
+            if k == 0 and st["pending"]:
+                flush_pending()
+            rc.t, rc.frame = t, i
+            scene._draw(tgt.canvas, rc)
+            tgt.accumulate(k == 0)
+            st["subs"] += 1
+            if k == n - 1:
+                tgt.submit(blurred=True)
+                st["pending"] = True
+                st["drawn"] += 1
             return
         if dirty or (st["last"] is None and not st["pending"]):
             if st["pending"]:
@@ -383,6 +524,7 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
             tgt.submit()
             st["pending"] = True
             st["drawn"] += 1
+            st["subs"] += 1
         else:
             if st["pending"]:
                 flush_pending()
@@ -399,13 +541,15 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
     if idle is not None:
         idle()
     info = {"out": out, "frames": n, "seconds": n / scene.fps, "size": (w, h), "fps": scene.fps, "elapsed": dt,
-            "drawn": stats["drawn"], "gpu": tgt.gpu, "encoder": wr.encoder, "built": scene.t}
+            "drawn": stats["drawn"], "gpu": tgt.gpu, "encoder": wr.encoder, "built": scene.t,
+            "subframes": stats["subs"]}
     if not quiet:
         over = ""
         if scene.duration is not None and scene.t > scene.duration + 1e-6:
             over = f"  (build ran {scene.t:.2f}s, cut to {scene.duration:g}s)"
+        blur = f", blur {shutter:g} x{stats['subs'] / max(1, stats['drawn']):.1f}" if shutter else ""
         print(f"OK {out}  {n / scene.fps:.2f}s  {w}x{h}@{scene.fps}  {n} frames in {dt:.1f}s "
-              f"({n / max(dt, 1e-9):.0f} fps, {'gpu' if tgt.gpu else 'cpu'}+{wr.encoder}){over}")
+              f"({n / max(dt, 1e-9):.0f} fps, {'gpu' if tgt.gpu else 'cpu'}+{wr.encoder}{blur}){over}")
     return info
 
 

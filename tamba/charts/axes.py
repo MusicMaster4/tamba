@@ -49,6 +49,114 @@ def _ticks(lo, hi, st):
     return [lo + i * st for i in range(n + 1)]
 
 
+def _num(v):
+    return isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool)
+
+
+def _xfmt(v):
+    """Tick text for an x value: years stay '2015' (no thousands comma)."""
+    if abs(v - round(v)) < 1e-9 and 1000 <= abs(v) <= 2999:
+        return str(int(round(v)))
+    return tick_text(v, 1 if abs(v - round(v)) < 1e-9 else 0.1)
+
+
+def x_layout(x, n, width, size, every=None):
+    """Positions + ticks for a data chart's x axis.
+
+    Numeric x (years, measurements) -> true spacing; strings -> evenly spaced categories.
+    Returns (positions, (lo, hi), ticks {pos: text}, labels [str]).
+    """
+    if x is not None and len(x) and all(_num(v) for v in x):
+        xs = np.asarray(x, dtype=float)
+        lo, hi = float(xs.min()), float(xs.max())
+        if hi <= lo:
+            hi = lo + 1
+        gaps = np.diff(np.sort(xs)) / (hi - lo) * width
+        if every is None and len(xs) <= 14 and (len(xs) < 2 or gaps.min() >= size * 3.2):
+            ticks = {float(v): _xfmt(v) for v in xs}
+        else:
+            st = nice_step(hi - lo, max(2, min(8, int(width / (size * 5)))))
+            if all(abs(v - round(v)) < 1e-9 for v in xs):
+                st = max(1.0, round(st))
+            vals = _ticks(math.ceil(lo / st - 1e-9) * st, hi, st)
+            ticks = {float(v): _xfmt(v) for v in vals}
+        return xs, (lo, hi), ticks, [_xfmt(v) for v in xs]
+    labels = [str(v) for v in x] if x is not None else [str(i + 1) for i in range(n)]
+    k = every or max(1, int(np.ceil(n / 10)))
+    ticks = {float(i): labels[i] for i in range(0, n, k)}
+    if (n - 1) % k and (n - 1) - max(ticks) >= k * 0.6:
+        ticks[float(n - 1)] = labels[n - 1]
+    return np.arange(n, dtype=float), (0.0, float(max(n - 1, 1))), ticks, labels
+
+
+def edge_align(ax):
+    """Newsroom detail: x tick labels that sit on the plot's left / right edge are aligned to it (not centred),
+    so the first one never collides with the y labels and the last one stays clear of end labels."""
+    w, h = ax.w, ax.h
+    for t in ax.tick_labels.children:
+        b = t.bbox
+        if t.y > -h / 2 - 2:
+            continue
+        hw = b.width / 2
+        if abs(t.x + w / 2) < 2 and hw > 0:
+            t.x += hw - 2
+        elif abs(t.x - w / 2) < 2 and hw > 0:
+            t.x -= hw - 2
+
+
+def _mono_slopes(x, y):
+    """Fritsch-Carlson / Steffen tangents: a smooth curve that never overshoots the data (no fake dips)."""
+    n = len(x)
+    h = np.diff(x)
+    h[h == 0] = 1e-9
+    d = np.diff(y) / h
+    m = np.zeros(n)
+    if n == 2:
+        m[:] = d[0]
+        return m
+    w1 = 2 * h[1:] + h[:-1]
+    w2 = h[1:] + 2 * h[:-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        hm = (w1 + w2) / (w1 / d[:-1] + w2 / d[1:])
+    m[1:-1] = np.where(d[:-1] * d[1:] > 0, hm, 0.0)
+
+    def end(h0, h1, d0, d1):
+        e = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+        if np.sign(e) != np.sign(d0):
+            return 0.0
+        if np.sign(d0) != np.sign(d1) and abs(e) > abs(3 * d0):
+            return 3 * d0
+        return e
+    m[0] = end(h[0], h[1], d[0], d[1])
+    m[-1] = end(h[-1], h[-2], d[-1], d[-2])
+    return m
+
+
+def monotone_path(points, path=None, move=True):
+    """skia path through local (y-up) points, x increasing, with monotone cubic interpolation.
+    Pass `path` to append to an existing path (move=False continues it with a line to the first point)."""
+    pts = np.asarray(points, dtype=float)
+    p = path if path is not None else skia.Path()
+    if len(pts) == 0:
+        return p
+    x, y = pts[:, 0], pts[:, 1]
+    (p.moveTo if move else p.lineTo)(x[0], -y[0])
+    if len(pts) < 3:
+        for a, b in pts[1:]:
+            p.lineTo(a, -b)
+        return p
+    rev = x[-1] < x[0]
+    if rev:
+        x, y = x[::-1], y[::-1]
+    m = _mono_slopes(x, y)
+    if rev:
+        x, y, m = x[::-1], y[::-1], m[::-1]
+    for i in range(len(x) - 1):
+        hx = (x[i + 1] - x[i]) / 3
+        p.cubicTo(x[i] + hx, -(y[i] + m[i] * hx), x[i + 1] - hx, -(y[i + 1] - m[i + 1] * hx), x[i + 1], -y[i + 1])
+    return p
+
+
 class Plot(Shape):
     """A function curve inside Axes. .at(x) -> scene point on the curve."""
     _color_target = "stroke"
@@ -340,17 +448,60 @@ class Axes(Group):
         self.content.add(ln)
         return ln
 
-    def vline(self, x, y0=None, y1=None, **kw):
+    def vline(self, x, y0=None, y1=None, label=None, **kw):
+        """Dashed vertical line at x (part of the axes). label="..." -> a Ref you play to show instead."""
+        if label is not None:
+            return self.ref(x=x, label=label, color=kw.get("stroke"))
         kw.setdefault("dash", (10, 10))
         kw.setdefault("stroke", C.MUTED)
         kw.setdefault("stroke_width", 2.5)
         return self.line((x, self.y0 if y0 is None else y0), (x, self.y1 if y1 is None else y1), **kw)
 
-    def hline(self, y, x0=None, x1=None, **kw):
+    def hline(self, y, x0=None, x1=None, label=None, **kw):
+        """Dashed horizontal line at y (part of the axes). label="..." -> a Ref you play to show instead."""
+        if label is not None:
+            return self.ref(y=y, label=label, color=kw.get("stroke"))
         kw.setdefault("dash", (10, 10))
         kw.setdefault("stroke", C.MUTED)
         kw.setdefault("stroke_width", 2.5)
         return self.line((self.x0 if x0 is None else x0, y), (self.x1 if x1 is None else x1, y), **kw)
+
+    # ---------------------------------------------------------------- annotations (hidden until played)
+    def ref(self, y=None, x=None, label=None, color=None, size=22.0):
+        """Reference line at value y (horizontal) or x (vertical) with a small label at its end.
+        Returns a node that appears when played: self.play(ax.ref(y=50, label="target"))."""
+        from .notes import Ref
+        if y is not None:
+            a, b = self.l(self.x0, y), self.l(self.x1, y)
+        else:
+            a, b = self.l(x, self.y0), self.l(x, self.y1)
+        r = Ref(a, b, label, color=color, size=size)
+        self.over.add(r)
+        return r
+
+    def band(self, a, b, label=None, axis="x", color=None, opacity=0.055):
+        """Tinted span from a to b along x (a period) or y (axis="y", a range), with an optional label.
+        Returns a node that appears when played: self.play(ax.band(2008, 2009, "Recession"))."""
+        from .notes import Band
+        if axis == "x":
+            p, q = self.l(a, self.y0), self.l(b, self.y1)
+        else:
+            p, q = self.l(self.x0, a), self.l(self.x1, b)
+        bd = Band(p[0], p[1], q[0], q[1], label, color=color, opacity=opacity, vertical=axis == "x",
+                  label_at="inside")
+        bd.z = -1              # under the data, inside the plot
+        self.content.add(bd)
+        return bd
+
+    def annotate(self, x, y, text, direction=None, length=64.0, dot=True, **kw):
+        """Short label + leader line pointing at data point (x, y); direction UR/UL/DR/DL/UP/DOWN (auto by default).
+        Returns a node that appears when played: self.play(ax.annotate(3, 9.5, "peak"))."""
+        from .notes import Note, auto_direction
+        p = self.l(x, y)
+        d = direction if direction is not None else auto_direction(p, self.w, self.h)
+        n = Note(p, text, d, length=length, dot=dot, **kw)
+        self.over.add(n)
+        return n
 
     def label(self, x, y, text, direction=UR, gap=14.0, **kw):
         kw.setdefault("size", 28)

@@ -9,11 +9,11 @@ from .anim import Anim
 from .node import Node, Group
 from .shapes import Shape
 
-K = 72  # samples per contour
+K = 144  # samples per contour
 
 
 def _contours(shape):
-    """World-space contours of a shape as (K, 2) arrays."""
+    """World-space contours of a shape as (K, 2) arrays plus whether each is closed."""
     path = shape.path
     if path is None or path.isEmpty():
         return []
@@ -29,22 +29,98 @@ def _contours(shape):
             for i in range(K):
                 r = m.getPosTan(L * i / (K if closed else K - 1))
                 pts[i] = (r[0].x(), r[0].y())
-            out.append(pts)
+            out.append(_C(pts, closed))
         if not m.nextContour():
             break
     return out
 
 
-def _align(a, b):
-    """Rotate/reverse contour b so it matches a with the least travel."""
-    best, bd = b, None
-    for cand in (b, b[::-1]):
-        for s in range(0, K, 3):
-            r = np.roll(cand, s, axis=0)
-            d = float(((a - r) ** 2).sum())
-            if bd is None or d < bd:
-                best, bd = r, d
-    return best
+class _C(np.ndarray):
+    """A sampled contour that remembers whether it is closed."""
+
+    def __new__(cls, pts, closed=True):
+        o = np.asarray(pts, dtype=float).view(cls)
+        o.closed = closed
+        return o
+
+    def __array_finalize__(self, obj):
+        self.closed = getattr(obj, "closed", True)
+
+
+def _area(c):
+    x, y = c[:, 0], c[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def _xcorr(f, g):
+    """r -> sum_i f[i] * g[(i + r) % n], for every shift r at once."""
+    return np.real(np.fft.ifft(np.conj(np.fft.fft(f)) * np.fft.fft(g)))
+
+
+def _match(a, b):
+    """Correspond contour b to a: best start point, direction and rotation (penalised so shapes only turn
+    when that clearly fits better). Returns (b re-indexed and centred, rotation angle, centroids)."""
+    ca, cb = a.mean(axis=0), b.mean(axis=0)
+    A, B0 = np.asarray(a - ca), np.asarray(b - cb)
+    sab = float((A ** 2).sum() + (B0 ** 2).sum()) or 1.0
+    best = None
+    closed = getattr(a, "closed", True) or getattr(b, "closed", True)
+    for B in (B0, B0[::-1]):
+        if closed:
+            D = _xcorr(A[:, 0], B[:, 0]) + _xcorr(A[:, 1], B[:, 1])
+            X = _xcorr(A[:, 0], B[:, 1]) - _xcorr(A[:, 1], B[:, 0])
+        else:
+            D = np.array([float((A * B).sum())])
+            X = np.array([float((A[:, 0] * B[:, 1] - A[:, 1] * B[:, 0]).sum())])
+        th = np.arctan2(X, D)
+        cost = sab - 2 * np.hypot(D, X) + 0.12 * sab * th ** 2
+        cost0 = sab - 2 * D                                  # same shift, no rotation at all
+        use0 = cost0 <= cost + 0.02 * sab
+        cost = np.where(use0, cost0, cost)
+        r = int(np.argmin(cost))
+        cand = (float(cost[r]), np.roll(B, -r, axis=0), 0.0 if use0[r] else float(th[r]))
+        if best is None or cand[0] < best[0]:
+            best = cand
+    return best[1], best[2], ca, cb
+
+
+def _rot(P, th):
+    c, s = np.cos(th), np.sin(th)
+    return np.column_stack([P[:, 0] * c - P[:, 1] * s, P[:, 0] * s + P[:, 1] * c])
+
+
+def _pair(ca, cb):
+    """Pair contours by size (outlines with outlines, holes with holes); extras grow from / shrink to a point
+    at their own centre, so nothing flies across the shape."""
+    ca = sorted(ca, key=lambda c: -abs(_area(c)))
+    cb = sorted(cb, key=lambda c: -abs(_area(c)))
+    out = []
+    for i in range(max(len(ca), len(cb))):
+        a = ca[i] if i < len(ca) else None
+        b = cb[i] if i < len(cb) else None
+        if a is None:
+            a = _C(np.tile(b.mean(axis=0), (K, 1)), b.closed)
+        if b is None:
+            b = _C(np.tile(a.mean(axis=0), (K, 1)), a.closed)
+        out.append((a, b))
+    return out
+
+
+class _Pair:
+    """Interpolates one contour: centroid travels straight, the shape turns by the matched angle and blends."""
+
+    def __init__(self, a, b):
+        Bm, th, ca, cb = _match(a, b)
+        self.A = np.asarray(a - ca)
+        self.Bu = _rot(Bm, -th)            # b's shape expressed in a's orientation
+        self.th, self.ca, self.cb = th, ca, cb
+        self.closed = (getattr(a, "closed", True), getattr(b, "closed", True))
+
+    def at(self, t):
+        P = self.A + (self.Bu - self.A) * t
+        if self.th:
+            P = _rot(P, self.th * t)
+        return P + self.ca + (self.cb - self.ca) * t
 
 
 def _style(s):
@@ -62,26 +138,19 @@ def _inherit(n):
 class _Blob(Shape):
     def __init__(self, ca, cb, sa, sb):
         super().__init__(skia.Path(), fill=None, stroke=None)
-        n = max(len(ca), len(cb))
-        ca, cb = list(ca), list(cb)
-        ctr_a = np.mean(np.vstack(ca), axis=0) if ca else np.mean(np.vstack(cb), axis=0)
-        ctr_b = np.mean(np.vstack(cb), axis=0) if cb else ctr_a
-        while len(ca) < n:
-            ca.append(np.tile(ctr_a, (K, 1)))
-        while len(cb) < n:
-            cb.append(np.tile(ctr_b, (K, 1)))
-        self.pairs = [(a, _align(a, b)) for a, b in zip(ca, cb)]
+        self.pairs = [_Pair(a, b) for a, b in _pair(list(ca), list(cb))]
         self.sa, self.sb = sa, sb
         self.mix(0.0)
 
     def mix(self, t):
         p = skia.Path()
-        for a, b in self.pairs:
-            pts = a + (b - a) * t
+        for pr in self.pairs:
+            pts = pr.at(t)
             p.moveTo(pts[0][0], pts[0][1])
             for x, y in pts[1:]:
                 p.lineTo(x, y)
-            p.close()
+            if pr.closed[t >= 0.5]:
+                p.close()
         p.setFillType(skia.PathFillType.kEvenOdd)
         self.path = p
         (fa, sa, wa, oa, ga), (fb, sb, wb, ob, gb) = self.sa, self.sb

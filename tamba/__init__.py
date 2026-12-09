@@ -27,11 +27,18 @@ from .icons import Icon, find_icons
 from .morph import morph, Morph
 from .code import Code
 from .particles import Points, project
+from .color import along
+from .generative import noise, curl, FlowField, Blob, Ribbon, Ridges, Lissajous, Rose, Spiro
 from .motion import Rewrite, rewrite, Pen, Trail
+from .presets import Ripple, ripple, Trace, trace, Spotlight, spotlight, follow
 from .stories import (Story, PieStory, BarStory, LineStory, PlotStory, TimelineStory, NumberStory, QuoteStory)
+from .stories import AreaStory, ScatterStory, WaffleStory, SlopeStory, HistogramStory
 from .ui import (Footer, Box, Pill, connect, Legend, Stat, CountUp, ProgressRing, ProgressBar, underline,
                  strike, outline, marker, callout, DotGrid, GridLines, Glow)
+from .diagram import Tile, Edge, Send, Graph, Flow, Tree, Stack
+from .ui import tag
 from .charts import Axes, BarChart, PieChart, LineChart, Timeline, Table, Surface, nice_range
+from .charts import ScatterChart, AreaChart, Waffle, SlopeChart, Histogram, Note, Band, Ref
 from .renderer import render, still, sheet
 
 import math

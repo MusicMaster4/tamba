@@ -33,8 +33,9 @@ class KineticType(Scene):
         self.wait(0.5)
         self.play(d.exit("fade"), e.exit("zoom"))
 
-        # beat 4 — a quote written on stroke by stroke, then highlighted
+        # beat 4 — a quote written on stroke by stroke (balanced lines), then the key phrase takes the accent
         q = Quote("Simplicity is the ultimate sophistication.", size=118, max_width=1500)
-        hl = marker(q.find("ultimate sophistication"), color=ACCENT2, opacity=0.3)
+        key = q.find("ultimate sophistication")
         self.play(q.enter("write", dur=1.0))
-        self.play(hl.enter("wipe", dur=0.8), self.caption("— attributed to Leonardo da Vinci", size=32))
+        self.play(key.to(fill=ACCENT2, dur=0.6), underline(key, color=ACCENT2, width=3, gap=44).enter("draw", dur=0.9),
+                  self.caption("— attributed to Leonardo da Vinci", size=32))

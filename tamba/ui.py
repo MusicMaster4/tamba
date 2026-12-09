@@ -297,19 +297,49 @@ def marker(node, color=None, pad=(12, 14), opacity=0.3, r=8.0, **kw):
     return g
 
 
-def callout(target, text, direction=UR, length=110.0, color=None, size=28, **kw):
-    """Leader line from a node/point to a text label. Returns Group(dot, line, label)."""
+def callout(target, text, direction=UR, length=110.0, color=None, size=28, shelf=None, icon=None, **kw):
+    """Leader line from a node/point to a short label: a diagonal, then a short level shelf the label sits on.
+
+    Returns Group(dot, line, label) with .label. shelf=0 for a plain diagonal; icon="name" puts an icon first.
+    """
+    from .shapes import Curve
     d = np.asarray(direction, dtype=float)
     d = d / max(np.hypot(*d), 1e-9)
     p0 = _edge_point(target, pt(target) + d * 10000, 6) if isinstance(target, Node) else pt(target)
     p1 = p0 + d * length
+    side = 1.0 if d[0] >= 0 else -1.0
+    sh = (size * 1.1 if abs(d[1]) > 1e-6 else 0.0) if shelf is None else shelf
+    p2 = p1 + np.array([side * sh, 0.0])
     col = color or C.SOFT
-    dot = Dot(5, fill=col).move_to(p0)
-    ln = Line(p0, p1, stroke=col, stroke_width=2.5)
-    lab = Text(text, size=size, color=col, **kw)
-    lab.next_to(p1, RIGHT if d[0] >= 0 else LEFT, 14)
+    dot = Dot(4, fill=col).move_to(p0)
+    ln = Curve([p0, p1, p2] if sh > 0 else [p0, p1], smooth=False, stroke=col, stroke_width=1.75)
+    lab = tag(None, text, icon=icon, color=col, size=size, **kw) if icon else Text(text, size=size, color=col, **kw)
+    lab.next_to(p2, RIGHT if side > 0 else LEFT, size * 0.45)
     g = Group(dot, ln, lab)
     g.label = lab
+    return g
+
+
+def tag(node, text=None, icon=None, direction=DOWN, gap=16.0, size=26, color=None, icon_color=None, **kw):
+    """Label anything with an icon and/or 1-2 words in one call: tag(planet, "Earth", icon="globe").
+
+    Placed next to `node` (direction=DOWN/UP/LEFT/RIGHT); pass node=None to place it yourself.
+    Returns Group(icon, text) with .icon and .text.
+    """
+    col = color or C.SOFT
+    g = Group()
+    g.icon = g.text = None
+    if icon:
+        from .icons import Icon
+        g.icon = Icon(icon, size=size * 1.05, color=icon_color or col, weight=1.75)
+        g.add(g.icon)
+    if text:
+        g.text = Text(text, size=size, color=col, weight=kw.pop("weight", 450), **kw)
+        if g.icon is not None:
+            g.text.next_to(g.icon, RIGHT, size * 0.38)
+        g.add(g.text)
+    if node is not None:
+        g.next_to(node, direction, gap)
     return g
 
 

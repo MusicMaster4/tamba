@@ -132,6 +132,21 @@ class {cls}(QuoteStory):
         self.play(*[a.enter("draw") for a in arrows], lag=0.2)
         self.wait(2)
 '''),
+    "motion": ("wordless shapes: spatial waves, springs, idle loops, emphasis", '''class {cls}(Scene):
+    duration = 8
+    palette = "dusk"
+
+    def build(self):
+        dots = Group(*[Circle(30, fill=c) for c in palette(25)]).grid(5, 60)
+        self.play(dots.enter("pop", order="out", lag=0.04))                      # a wave from the middle
+        self.play(stagger(*[d.to(dy=40, dur=0.5, ease="spring") for d in dots], lag=0.03, order="left"))
+        for d in dots:
+            d.float(6, 3)                                                        # always something moving
+        self.wait(0.8)
+        self.play(dots[12].ripple(), spotlight(dots[12]))
+        self.wait(1.2)
+        self.play(spotlight(), dots.exit("shrink", order="in", lag=0.02))
+'''),
     "type": ("kinetic typography", '''class {cls}(Scene):
     duration = 15
     palette = "paper"

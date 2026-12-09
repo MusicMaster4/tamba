@@ -22,6 +22,7 @@ out vec2 q;
 out float hl;
 out float r;
 out vec4 c;
+out float bt;
 void main() {
     vec2 a = (M * vec3(seg.xy, 1.0)).xy;
     vec2 b = (M * vec3(seg.zw, 1.0)).xy;
@@ -29,7 +30,8 @@ void main() {
     float L = length(d);
     vec2 u = L > 1e-5 ? d / L : vec2(1.0, 0.0);
     vec2 n = vec2(-u.y, u.x);
-    r = max(wid * ws * 0.5, 0.0);
+    r = max(abs(wid) * ws * 0.5, 0.0);
+    bt = wid < 0.0 ? 1.0 : 0.0;   // negative width = butt ends (seamless polylines)
     float e = r + 1.0;
     q = vec2(corner.x * (L * 0.5 + e), corner.y * e);
     hl = L * 0.5;
@@ -44,11 +46,13 @@ in vec2 q;
 in float hl;
 in float r;
 in vec4 c;
+in float bt;
 out vec4 o;
 void main() {
     float dx = max(abs(q.x) - hl, 0.0);
-    float dist = length(vec2(dx, q.y));
+    float dist = bt > 0.5 ? abs(q.y) : length(vec2(dx, q.y));
     float a = clamp(r - dist + 0.5, 0.0, 1.0) * min(1.0, r * 2.0 + 0.25);
+    if (bt > 0.5) a *= clamp(hl - abs(q.x) + 0.5, 0.0, 1.0);
     o = vec4(c.rgb * c.a, c.a) * a;
 }
 """
@@ -154,9 +158,9 @@ def draw_segments(canvas, rc, data, alpha=1.0, glow=0.0, add=False, glow_strengt
             canvas.saveLayer(None, skia.Paint(ImageFilter=skia.ImageFilters.Blur(glow, glow),
                                               BlendMode=skia.BlendMode.kPlus, Alphaf=glow_strength))
         for path, (r, g, b, a, w) in bins.values():
-            p = skia.Paint(AntiAlias=True, Style=skia.Paint.kStroke_Style, StrokeWidth=w,
+            p = skia.Paint(AntiAlias=True, Style=skia.Paint.kStroke_Style, StrokeWidth=abs(w),
                            Color4f=skia.Color4f(r, g, b, a * alpha))
-            p.setStrokeCap(skia.Paint.kRound_Cap)
+            p.setStrokeCap(skia.Paint.kRound_Cap if w >= 0 else skia.Paint.kButt_Cap)
             if add:
                 p.setBlendMode(skia.BlendMode.kPlus)
             canvas.drawPath(path, p)

@@ -40,6 +40,7 @@ class Anim:
         self._begun = False
         self._done = False
         self._adds = ()
+        self._u = 0.0
 
     @property
     def total(self):
@@ -80,20 +81,22 @@ class Anim:
             self._ef = E.get(self.ease if self.ease is not None else self.default_ease)
             self.begin()
         if self.dur <= 1e-9 or lt >= self.dur - 1e-9:
+            self._u = 1.0
             self.update(self._ef(1.0))
             self._done = True
             self.finish()
         else:
-            self.update(self._ef(max(0.0, lt / self.dur)))
+            self._u = max(0.0, lt / self.dur)      # raw (un-eased) progress, for secondary curves
+            self.update(self._ef(self._u))
 
 
 class Par(Anim):
-    """Run animations together; lag staggers their starts."""
+    """Run animations together; lag staggers their starts (offsets= gives each start time explicitly)."""
 
-    def __init__(self, *anims, lag=0.0, delay=0.0):
+    def __init__(self, *anims, lag=0.0, delay=0.0, offsets=None):
         super().__init__(0.0, None, delay)
         self.anims = _flat(anims)
-        self.offsets = [i * lag for i in range(len(self.anims))]
+        self.offsets = list(offsets) if offsets is not None else [i * lag for i in range(len(self.anims))]
         self.rate = 1.0
         self._span()
 
@@ -146,8 +149,31 @@ class Seq(Par):
         self._span()
 
 
-def stagger(*anims, lag=0.06, delay=0.0):
-    return Par(*anims, lag=lag, delay=delay)
+def _subject(a):
+    for k in ("node", "target", "_node", "a"):
+        n = a.__dict__.get(k)
+        if isinstance(n, Node):
+            return n
+    ns = a.nodes()
+    return ns[0] if ns else None
+
+
+def stagger(*anims, lag=0.06, delay=0.0, order=None):
+    """Start animations one after another, `lag` seconds apart.
+
+    order= starts them by where their nodes are instead of list order: "left" "right" "top" "bottom" (a wave
+    sweeping from that side), "out" (from the middle), "in", "random", "center", "edges", or a point / node
+    (a ripple spreading from it). The total spread stays lag * (n - 1).
+        stagger(*[t.to(rotation=90, ease="spring") for t in tiles], lag=0.03, order=tiles[0])
+    """
+    if order is None:
+        return Par(*anims, lag=lag, delay=delay)
+    from .presets import _staggered
+    flat = _flat(anims)
+    units = [_subject(a) for a in flat]
+    if any(u is None for u in units):
+        raise ValueError("stagger(order=...) needs animations of nodes (node.to(...), node.enter() ...)")
+    return _staggered(units, flat, order, False, lag, delay, len(flat))
 
 
 class Wait(Anim):
@@ -198,11 +224,17 @@ def _same(a, b):
 
 
 class Tween(Anim):
-    """node.to(x=.., y=.., scale=.., rotation=.., opacity=.., fill=.., stroke=.., dx=.., dy=.., <any prop>=..)"""
+    """node.to(x=.., y=.., scale=.., rotation=.., opacity=.., fill=.., stroke=.., dx=.., dy=.., <any prop>=..)
+
+    smear=0.3 stretches the node along its direction of travel while it moves fast (and settles back to
+    exactly its own shape when it stops) — a subtle cartoon-free sense of speed for big moves.
+    """
 
     def __init__(self, target, props, dur=0.6, ease=None, delay=0.0):
         super().__init__(dur, ease, delay)
         self.target = target
+        props = dict(props)
+        self.smear = float(props.pop("smear", 0.0) or 0.0)
         self.props = props
 
     def begin(self):
@@ -228,10 +260,27 @@ class Tween(Anim):
                     s = getattr(o, key)
                     items.append((o, key, s, end, _kind(key, s, end)))
         self.items = items
+        self._sm = None
+        if self.smear and isinstance(t, Node) and not ({"scale", "sx", "sy"} & set(self.props)):
+            mv = {k: e - s for o, k, s, e, _ in items if o is t and k in ("x", "y")}
+            dx, dy = mv.get("x", 0.0), mv.get("y", 0.0)
+            if abs(dx) + abs(dy) > 1.0:
+                self._sm = (t.sx, t.sy, abs(dx) >= abs(dy), math.hypot(dx, dy))
 
     def update(self, a):
         for o, k, s, e, kind in self.items:
             setattr(o, k, _lerp(kind, s, e, a))
+        if self._sm is not None:
+            sx, sy, horiz, dist = self._sm
+            u, h = self._u, 0.01
+            v = (self._ef(min(1.0, u + h)) - self._ef(max(0.0, u - h))) / (min(1.0, u + h) - max(0.0, u - h))
+            speed = dist * abs(v) / max(self.dur, 1e-6)                    # px per second
+            k = 0.0 if u >= 1.0 else self.smear * min(1.0, speed / 2400.0)
+            n = self.target
+            if horiz:
+                n.sx, n.sy = sx * (1 + k), sy / math.sqrt(1 + k)
+            else:
+                n.sx, n.sy = sx / math.sqrt(1 + k), sy * (1 + k)
 
 
 def _geom_props(n):
@@ -293,16 +342,50 @@ class MethodAnim(Anim):
 
 
 # ------------------------------------------------------------------ entrances / exits
+def _slide_setup(n, direction):
+    """Masked slide: where the content starts (offset in parent units) and the fixed window, as reveal fractions."""
+    b = n._local_bounds()
+    if b is None:
+        return None
+    w, h = b.width(), b.height()
+    p = 40 + 0.1 * max(w, h)                       # the padding Node._draw adds around reveal boxes
+    m = 3.0
+    for l in n.walk():
+        sw = getattr(l, "stroke_width", 0.0) if getattr(l, "stroke", None) is not None else 0.0
+        m = max(m, 2.0 + sw * 0.5 + 2.2 * float(getattr(l, "glow", 0.0) or 0.0) + float(getattr(l, "shadow", 0.0) or 0.0))
+    m = min(m, p)
+    W, H = w + 2 * p, h + 2 * p
+    ux, uy = float(direction[0]), float(direction[1])
+    tx, ty = ux * (w + 2 * m), uy * (h + 2 * m)       # local units the content travels
+    r = math.radians(n.rotation)
+    c, s_ = math.cos(r), math.sin(r)
+    px, py = tx * n.sx, ty * n.sy
+    off = (px * c - py * s_, px * s_ + py * c)
+    base = ((p - m) / W, (p - m) / H, 1 - (p - m) / W, 1 - (p - m) / H)
+    return off, (tx / W, ty / H), base
+
+
+def _slide_reveal(base, f, k):
+    """Window that stays put while the content is displaced by k * travel."""
+    x0, y0, x1, y1 = base
+    return (x0 - f[0] * k, y0 - f[1] * k, x1 - f[0] * k, y1 - f[1] * k)
+
+
 class From(Anim):
-    """Animate from an offset state INTO the node's current state (hidden until it starts)."""
+    """Animate from an offset state INTO the node's current state (hidden until it starts).
+
+    opacity / dx / dy / scale / rotation / blur / reveal give the starting offset.
+    slide=(0, -1): the node slides out from behind an invisible edge (a masked reveal) coming from that side.
+    """
 
     default_ease = "out_quart"
 
     def __init__(self, node, dur=0.7, ease=None, delay=0.0, opacity=None, dx=0.0, dy=0.0, scale=None,
-                 rotation=0.0, blur=0.0, reveal=None):
+                 rotation=0.0, blur=0.0, reveal=None, slide=None):
         super().__init__(dur, ease, delay)
         self.node = node
         self.o = (opacity, dx, dy, scale, rotation, blur, reveal)
+        self.slide = slide
 
     def nodes(self):
         return list(self._adds) or [self.node]
@@ -312,6 +395,7 @@ class From(Anim):
         n.visible = True
         self.f = (n.x, n.y, n.sx, n.sy, n.rotation, n.opacity, n.blur)
         self._was_reveal = n.reveal
+        self._sl = _slide_setup(n, self.slide) if self.slide is not None else None
         self.update(0.0)
 
     def update(self, a):
@@ -329,32 +413,42 @@ class From(Anim):
         if rot:
             n.rotation = frot + rot * b
         if op is not None:
-            n.opacity = fop * (op + (1.0 - op) * min(1.0, a * 1.35))
+            n.opacity = fop * (op + (1.0 - op) * max(0.0, min(1.0, a * 1.35)))
         if blur:
-            n.blur = fblur + blur * b
+            n.blur = max(0.0, fblur + blur * b)
         if rev is not None:
             n.reveal = tuple(r + (t - r) * a for r, t in zip(rev, (0.0, 0.0, 1.0, 1.0)))
+        if self._sl is not None:
+            off, f, base = self._sl
+            n.x, n.y = fx + dx * b + off[0] * b, fy + dy * b + off[1] * b
+            n.reveal = _slide_reveal(base, f, b)
 
     def finish(self):
-        if self.o[6] is not None:
+        if self.o[6] is not None or self._sl is not None:
             self.node.reveal = self._was_reveal
 
 
 class Out(Anim):
-    """Animate to an offset state, then hide the node (its transform is restored so it can re-enter)."""
+    """Animate to an offset state, then hide the node (its transform is restored so it can re-enter).
 
-    default_ease = "in_cubic"
+    Motion follows the ease (accelerating away); opacity fades on its own smooth curve of time, so the node
+    dissolves while it starts to move instead of blinking out at the end. slide=(0, 1) exits behind an edge.
+    """
+
+    default_ease = "in_quad"
 
     def __init__(self, node, dur=0.45, ease=None, delay=0.0, opacity=0.0, dx=0.0, dy=0.0, scale=None,
-                 rotation=0.0, blur=0.0, reveal=None, remove=True):
+                 rotation=0.0, blur=0.0, reveal=None, remove=True, slide=None):
         super().__init__(dur, ease, delay)
         self.node = node
         self.o = (opacity, dx, dy, scale, rotation, blur, reveal)
         self.remove = remove
+        self.slide = slide
 
     def begin(self):
         n = self.node
         self.s = (n.x, n.y, n.sx, n.sy, n.rotation, n.opacity, n.blur, n.reveal)
+        self._sl = _slide_setup(n, self.slide) if self.slide is not None else None
 
     def update(self, a):
         n = self.node
@@ -370,17 +464,24 @@ class Out(Anim):
         if rot:
             n.rotation = srot + rot * a
         if op is not None:
-            n.opacity = sop * (1.0 + (op - 1.0) * a)
+            f = _smooth01(self._u / 0.9) if self._u < 1.0 else 1.0
+            n.opacity = sop * (1.0 + (op - 1.0) * max(f, min(1.0, a)))
         if blur:
             n.blur = sblur + blur * a
         if rev is not None:
             n.reveal = tuple(f + (r - f) * a for f, r in zip((0.0, 0.0, 1.0, 1.0), rev))
+        if self._sl is not None:
+            off, f, base = self._sl
+            n.x, n.y = sx0 + dx * a + off[0] * a, sy0 + dy * a + off[1] * a
+            n.reveal = _slide_reveal(base, f, a)
 
     def finish(self):
         n = self.node
         if self.remove:
             n.visible = False
             n.x, n.y, n.sx, n.sy, n.rotation, n.opacity, n.blur, n.reveal = self.s
+        elif self._sl is not None:
+            n.reveal = self.s[7]
 
 
 def _smooth01(x):
@@ -461,20 +562,40 @@ class Wave(Anim):
 
 
 class MoveAlong(Anim):
-    """Move a node along a shape's outline. rotate=True also turns it to follow the tangent."""
+    """Move a node along a shape's outline (or through a list of points, joined by a smooth curve).
+
+    rotate=True turns it to follow the tangent (a number adds that many degrees, e.g. rotate=-90 for an
+    arrow drawn pointing up); turns are smoothed so sharp corners do not snap. start / end are fractions of
+    the path; end > 1 keeps going round a closed path (end=3 = three laps).
+    """
 
     def __init__(self, node, path, dur=2.0, ease=None, delay=0.0, rotate=False, start=0.0, end=1.0):
         super().__init__(dur, ease, delay)
+        if not hasattr(path, "point_at"):
+            from .shapes import Curve
+            path = Curve([tuple(pt(p)) for p in path])
         self.node, self.path, self.rotate, self.range = node, path, rotate, (start, end)
+        self._ang = None
 
     def nodes(self):
         return [self.node]
 
+    def _at(self, t):
+        if self.range[1] > 1.0 or self.range[0] < 0.0:
+            t = t % 1.0
+        return t
+
     def update(self, a):
-        t = self.range[0] + (self.range[1] - self.range[0]) * a
+        t = self._at(self.range[0] + (self.range[1] - self.range[0]) * a)
         self.node.move_to(self.path.point_at(t))
-        if self.rotate:
-            self.node.rotation = self.path.angle_at(t)
+        if self.rotate is not False and self.rotate is not None:
+            off = 0.0 if self.rotate is True else float(self.rotate)
+            ang = self.path.angle_at(t) + off
+            if self._ang is not None:                       # shortest way round, lightly smoothed
+                d = (ang - self._ang + 180.0) % 360.0 - 180.0
+                ang = self._ang + (d if abs(d) < 25.0 or a >= 1.0 else d * 0.35)
+            self._ang = ang
+            self.node.rotation = ang
 
 
 class Var:

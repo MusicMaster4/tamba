@@ -1,6 +1,7 @@
 """Command line: python -m tamba <command>
 
-  render FILE [Scene]   -> mp4            -q draft|low|hd|2k|4k   --fps N   -o out.mp4   --cpu   --join
+  render FILE [Scene]   -> mp4            -q draft|low|hd|2k|4k   --fps N   -o out.mp4   --cpu   --join [--xfade S]
+                           --motion-blur S   (shutter; default 0.5 for hd and up, 0 for draft / low)
   frame  FILE [Scene]   -> png at -t SEC  (--scale 0.5 for a small preview)
   sheet  FILE [Scene]   -> ONE png with -n frames across the video (cheapest way to review)
   check  FILE [Scene]   -> text report: off-screen / overlapping text, duration   (--timeline: what happens when)
@@ -74,6 +75,9 @@ def main(argv=None):
     p.add_argument("--range", help=argparse.SUPPRESS)
     p.add_argument("--joined", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--join", action="store_true", help="render every scene in the file and join them into one video")
+    p.add_argument("--xfade", type=float, default=0.0, help="with --join: cross-fade seconds between scenes (0 = cut)")
+    p.add_argument("--motion-blur", type=float, default=None, dest="motion_blur",
+                   help="shutter as a fraction of a frame (0.5 = 180 deg); default: 0.5 for hd and up, 0 for draft/low")
     p.add_argument("--no-lint", action="store_true", help="skip the layout check printed after the render")
     p = sub.add_parser("frame")
     common(p)
@@ -119,7 +123,7 @@ def main(argv=None):
         scenes = load_scenes(args.file, args.scene)
         many = len(scenes) > 1
         join = args.cmd == "render" and args.join and many
-        parts = []
+        parts, secs = [], []
         for k, sc in enumerate(scenes):
             if args.cmd == "render":
                 rng = tuple(int(v) for v in args.range.split(":")) if args.range else None
@@ -136,8 +140,10 @@ def main(argv=None):
                     parts.append(target)
                 else:
                     target = _out(args, sc, ".mp4", many)
-                R.render(sc, target, quality=args.quality, fps=args.fps, gpu=not args.cpu, encoder=args.encoder,
-                         crf=args.crf, workers=args.workers, frames=rng, idle=idle, quiet=join)
+                info = R.render(sc, target, quality=args.quality, fps=args.fps, gpu=not args.cpu, encoder=args.encoder,
+                                crf=args.crf, workers=args.workers, frames=rng, idle=idle, quiet=join,
+                                motion_blur=args.motion_blur)
+                secs.append(info["seconds"])
                 if join:
                     print(f"   {sc.__name__}")
                 if lint and lint[0]:
@@ -155,7 +161,7 @@ def main(argv=None):
         if join:
             stem = os.path.splitext(os.path.basename(args.file))[0]
             out = args.out or os.path.join("out", stem + ".mp4")
-            ok = R.concat(parts, out)
+            ok = R.concat(parts, out, xfade=args.xfade, seconds=secs, encoder=args.encoder, crf=args.crf)
             for x in parts:
                 if os.path.exists(x):
                     os.remove(x)

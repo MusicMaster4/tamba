@@ -12,17 +12,24 @@ import textwrap
 def listing(what="presets", query=None) -> str:
     what = (what or "presets").lower()
     if what == "presets":
-        from .presets import ENTER, EXIT, TEXT_ALIASES
+        from .presets import ENTER, EXIT, TEXT_ALIASES, ORDERS
         return "\n".join([
             "enter (any node):  " + " ".join(list(ENTER) + ["draw"]),
             "enter (text only): " + " ".join(list(TEXT_ALIASES) + ["mask", "scramble"]),
             "exit:              " + " ".join(list(EXIT) + ["undraw"]),
-            "emphasis:          pulse() wiggle() shake() flash(color)",
-            'options:           dur, ease, delay, lag, by="chars"|"words"|"lines"|"children"|"leaves", reverse',
+            "emphasis:          pulse() wiggle() shake() flash(color) ripple() trace() spotlight()"
+            "   (spotlight() with no nodes restores)",
+            "idle loops:        float(amp, period) breathe(amount) sway(deg) spin(period) orbit(center)"
+            "   (return the node; .still() stops)",
+            "choreography:      stagger(*anims, lag=, order=)  follow(group, dx=.., lag=)  Seq(..)  Par(..)",
+            'options:           dur, ease, delay, lag, by="chars"|"words"|"lines"|"children"|"leaves", reverse,',
+            "                   order=" + " ".join(ORDERS),
         ])
     if what == "eases":
         from .easing import EASES
-        return " ".join(sorted(EASES))
+        return (" ".join(sorted(EASES)) + '\nalso:  "spring(0.3)" (bounce 0..0.6)  "bezier(x1,y1,x2,y2)" (CSS curve)'
+                "\npicks: smooth = moves (default)  emphasized = entrances  accelerate = exits  "
+                "swift = wipes / big moves  spring = scale-ins  anticipate = pull back first")
     if what == "colors":
         from . import color as C
         skip = ("accent", "accent2", "none", "transparent")

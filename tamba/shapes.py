@@ -37,10 +37,15 @@ class Shape(Node):
 
     fill / stroke: colour, Gradient or None.   stroke_width: px.   glow: blur radius of an additive halo.
     draw_start / draw_end: 0..1 portion of the outline that is drawn (animate for draw-on effects).
-    dash: (on, off) px.   round: corner rounding radius applied to the whole path.
+    dash: (on, off) px.   dash_offset: px (tween it to slide the dashes).   flow: px/s, dashes travel by themselves.
+    round: corner rounding radius applied to the whole path.   cap / join: "round" (default) | "butt" | "square".
+    stroke=along(a, b, ..): colour changes along the line (start -> end) instead of across the box.
+    taper: width profile along the line — 0.3 (both ends thin over 30%), (0, 1) thin -> full (comet),
+           (1, 0.2, 1) any number of stops, or fn(u) -> multiplier for u in 0..1.
     """
 
-    _props = Node._props + ("stroke_width", "draw_start", "draw_end", "glow", "fill_opacity", "stroke_opacity", "round")
+    _props = Node._props + ("stroke_width", "draw_start", "draw_end", "glow", "fill_opacity", "stroke_opacity", "round",
+                            "dash_offset")
     _paint_props = ("fill", "stroke", "glow_color")
     _color_target = "fill"
 
@@ -49,7 +54,7 @@ class Shape(Node):
         self.__dict__.update(_path=path, _dirty=path is None, _bounds=None, fill=fill, stroke=stroke,
                              stroke_width=stroke_width, fill_opacity=1.0, stroke_opacity=1.0, draw_start=0.0,
                              draw_end=1.0, glow=glow, glow_color=None, dash=None, round=0.0, cap="round",
-                             join="round", shadow=0.0)
+                             join="round", shadow=0.0, dash_offset=0.0, _flow=0.0, taper=None)
         if color is not None:
             self.color = color
         elif fill is None and stroke is None:
@@ -125,17 +130,191 @@ class Shape(Node):
         v = r[1]
         return math.degrees(math.atan2(-v.y(), v.x()))
 
+    # ---------------------------------------------------------------- stroke craft
+    @property
+    def flow(self):
+        """px per second the dash pattern travels along the line (needs dash=(on, off)); negative = backwards."""
+        return self.__dict__.get("_flow", 0.0)
+
+    @flow.setter
+    def flow(self, v):
+        self.__dict__["_flow"] = float(v or 0.0)
+        self.__dict__["_live"] = bool(v) or type(self)._live
+        self._mark()
+
+    def _phase(self):
+        # Skia's dash phase moves the pattern backwards; offset / flow are "forward along the line"
+        return -(self.dash_offset + self.flow * self.__dict__.get("_t", 0.0))
+
+    def _width_at(self, u):
+        """Stroke width (px) at fractions u (array) along the outline, from stroke_width and taper."""
+        tp, sw = self.taper, self.stroke_width
+        if tp is None:
+            return np.full_like(u, sw)
+        if callable(tp):
+            return sw * np.clip(np.broadcast_to(np.asarray(tp(u), float), u.shape), 0.0, None)
+        if np.ndim(tp) == 0:
+            k = max(float(tp), 1e-4)
+            e = np.clip(np.minimum(u, 1.0 - u) / k, 0.0, 1.0)
+            return sw * np.sqrt(e * (2.0 - e))            # round-ish ends, like a brush lifting off
+        st = np.asarray(tp, float)
+        return sw * np.interp(u, np.linspace(0.0, 1.0, len(st)), st)
+
+    def _intervals(self, L, d0, d1):
+        """Visible [a, b] distance intervals of a contour of length L, after trim and dash."""
+        if d1 <= d0:
+            return []
+        if not self.dash:
+            return [(d0, d1)]
+        pat = [max(float(v), 0.0) for v in self.dash]
+        if len(pat) % 2:
+            pat = pat * 2
+        per = sum(pat)
+        if per <= 1e-6:
+            return [(d0, d1)]
+        out = []
+        s = -(self._phase() % per)
+        while s < d1:
+            for i in range(0, len(pat), 2):
+                a, b = s, s + pat[i]
+                if b > d0 and a < d1 and pat[i] > 0:
+                    out.append((max(a, d0), min(b, d1)))
+                s += pat[i] + pat[i + 1]
+        return out
+
+    def _ribbon(self, canvas, a, spec, glow=False, span=None):
+        """Draw the stroke as a filled outline: variable width (taper) and / or colour along the line."""
+        path = self.path
+        m = canvas.getTotalMatrix()
+        dev = abs(m.getScaleX() * m.getScaleY() - m.getSkewX() * m.getSkewY()) ** 0.5 or 1.0
+        meas = skia.PathMeasure(path, False)
+        contours = []
+        while True:
+            L = meas.getLength()
+            if L > 1e-6:
+                contours.append((L, meas.isClosed()))
+            if not meas.nextContour():
+                break
+        total = sum(c[0] for c in contours)
+        if total <= 0:
+            return
+        if span is None:
+            span = (max(0.0, self.draw_start) * total, min(1.0, self.draw_end) * total)
+        meas = skia.PathMeasure(path, False)
+        outline = skia.Path()
+        strips = []          # (left pts, right pts, u values) per visible piece, for colour-along
+        cap = self.cap
+        base = 0.0
+        ci = 0
+        while ci < len(contours):
+            while meas.getLength() <= 1e-6:
+                meas.nextContour()
+            L, closed = contours[ci]
+            lo, hi = max(span[0] - base, 0.0), min(span[1] - base, L)
+            full_loop = closed and lo <= 1e-6 and hi >= L - 1e-6 and not self.dash
+            for s0, s1 in self._intervals(L, lo, hi):
+                n = int(min(4000, max(6, (s1 - s0) * dev / 2.5)))
+                ds = np.linspace(s0, s1, n + 1)
+                if full_loop:
+                    ds = ds[:-1]
+                pos = np.empty((len(ds), 2))
+                tan = np.empty((len(ds), 2))
+                for i, d in enumerate(ds.tolist()):
+                    r = meas.getPosTan(d)
+                    if r is None:
+                        pos[i], tan[i] = pos[i - 1] if i else (0, 0), tan[i - 1] if i else (1, 0)
+                        continue
+                    pos[i] = (r[0].x(), r[0].y())
+                    tan[i] = (r[1].x(), r[1].y())
+                u = (base + ds) / total
+                hw = self._width_at(u) * 0.5
+                nrm = np.c_[-tan[:, 1], tan[:, 0]]
+                left = pos + nrm * hw[:, None]
+                right = pos - nrm * hw[:, None]
+                if full_loop:
+                    outline.addPoly([skia.Point(*q) for q in left.tolist()], True)
+                    outline.addPoly([skia.Point(*q) for q in right[::-1].tolist()], True)
+                    strips.append((np.vstack([left, left[:1]]), np.vstack([right, right[:1]]), np.r_[u, (base + L) / total]))
+                    continue
+                ring = [left]
+                ring.append(_cap_pts(pos[-1], tan[-1], hw[-1], cap, 1.0))
+                ring.append(right[::-1])
+                ring.append(_cap_pts(pos[0], tan[0], hw[0], cap, -1.0))
+                outline.addPoly([skia.Point(*q) for q in np.vstack(ring).tolist()], True)
+                if cap != "butt":   # the colour strip runs past the ends so caps are covered
+                    ext = hw + 2.0 / dev
+                    left = np.vstack([left[:1] - tan[:1] * ext[0], left, left[-1:] + tan[-1:] * ext[-1]])
+                    right = np.vstack([right[:1] - tan[:1] * ext[0], right, right[-1:] + tan[-1:] * ext[-1]])
+                    u = np.r_[u[0], u, u[-1]]
+                strips.append((left, right, u))
+            base += L
+            ci += 1
+            if not meas.nextContour():
+                break
+        if outline.isEmpty():
+            return
+        p = skia.Paint(AntiAlias=True)
+        is_along = isinstance(spec, C.Gradient) and spec.kind == "along"
+        if not is_along:
+            self._set_paint(p, spec, a)
+            if glow:
+                return outline, p
+            canvas.drawPath(outline, p)
+            return
+        # colour along the line: an AA clip of the outline, filled with a mesh that carries the gradient in u
+        cols, ps = spec.oklab_stops(a)
+        p.setShader(skia.GradientShader.MakeLinear([skia.Point(0, 0), skia.Point(1000, 0)], cols, ps))
+        p.setDither(True)
+        pts, texs, idx = [], [], []
+        pad = 1.5 / dev
+        for left, right, u in strips:
+            d = left - right
+            k = pad / np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-6)
+            left2, right2 = left + d * k[:, None], right - d * k[:, None]
+            o = len(pts)
+            for (lx, ly), (rx, ry), uu in zip(left2.tolist(), right2.tolist(), (u * 1000).tolist()):
+                pts += [skia.Point(lx, ly), skia.Point(rx, ry)]
+                texs += [skia.Point(uu, 0), skia.Point(uu, 0)]
+            for i in range(len(u) - 1):
+                j = o + 2 * i
+                idx += [j, j + 1, j + 2, j + 1, j + 3, j + 2]
+        verts = skia.Vertices(skia.Vertices.kTriangles_VertexMode, pts, texs, None, idx)
+        if glow:
+            return outline, (verts, p)
+        canvas.save()
+        canvas.clipPath(outline, skia.ClipOp.kIntersect, True)
+        canvas.drawVertices(verts, p)
+        canvas.restore()
+
+    def _ribbon_glow(self, canvas, a, spec, has_fill):
+        res = self._ribbon(canvas, a, spec, glow=True)
+        if not res:
+            return
+        outline, p = res
+        for sigma, k in ((self.glow, 0.55), (self.glow * 0.35, 0.5)):
+            lp = skia.Paint(ImageFilter=skia.ImageFilters.Blur(sigma, sigma), BlendMode=skia.BlendMode.kPlus)
+            lp.setAlphaf(k)
+            b = outline.getBounds()
+            e = sigma * 3 + 2
+            canvas.saveLayer(skia.Rect.MakeLTRB(b.left() - e, b.top() - e, b.right() + e, b.bottom() + e), lp)
+            if isinstance(p, tuple):
+                canvas.clipPath(outline, skia.ClipOp.kIntersect, True)
+                canvas.drawVertices(p[0], p[1])
+            else:
+                canvas.drawPath(outline, p)
+            canvas.restore()
+
     # ---------------------------------------------------------------- drawing
     def _effect(self, trim=True):
         fx = None
         if self.round > 0:
             fx = skia.CornerPathEffect.Make(self.round)
         if self.dash:
-            d = skia.DashPathEffect.Make([float(v) for v in self.dash], 0)
+            d = skia.DashPathEffect.Make([float(v) for v in self.dash], self._phase())
             fx = d if fx is None else skia.PathEffect.MakeCompose(d, fx)
         if trim and (self.draw_start > 0.0 or self.draw_end < 1.0):
             t = skia.TrimPathEffect.Make(max(0.0, self.draw_start), max(0.0, min(1.0, self.draw_end)))
-            fx = t if fx is None else skia.PathEffect.MakeCompose(fx, t) if not self.dash else skia.PathEffect.MakeCompose(fx, t)
+            fx = t if fx is None else skia.PathEffect.MakeCompose(fx, t)
         return fx
 
     def _set_paint(self, paint, spec, a):
@@ -166,10 +345,21 @@ class Shape(Node):
         path = self.path
         if path is None or path.isEmpty():
             return
+        self.__dict__["_t"] = rc.t
         has_stroke = self.stroke is not None and self.stroke_width > 0 and self.stroke_opacity > 0 \
             and self.draw_end > self.draw_start
         has_fill = self.fill is not None and self.fill_opacity > 0
         if not (has_stroke or has_fill):
+            return
+        if has_stroke and (self.taper is not None or (isinstance(self.stroke, C.Gradient) and self.stroke.kind == "along")):
+            # brush-like stroke: Skia cannot vary width / colour along a path, so it is drawn as a filled outline
+            fp = self._fill_paint(a) if has_fill else None
+            if self.glow > 0:
+                gc = self.glow_color
+                self._ribbon_glow(canvas, a * self.stroke_opacity, self.stroke if gc is None else gc, has_fill)
+            if fp is not None:
+                canvas.drawPath(path, fp)
+            self._ribbon(canvas, a * self.stroke_opacity, self.stroke)
             return
         sp = self._stroke_paint(a) if has_stroke else None
         fp = self._fill_paint(a) if has_fill else None
@@ -202,6 +392,22 @@ class Shape(Node):
 
 
 # ------------------------------------------------------------------ path helpers
+def _cap_pts(p, t, hw, cap, sign):
+    """Points of a stroke cap at p (tangent t, half width hw), going from the left edge to the right edge.
+
+    sign=+1 for the end cap, -1 for the start cap (which runs right -> left)."""
+    t = np.asarray(t, float) * sign
+    n = np.array([-t[1], t[0]])
+    if cap == "butt" or hw <= 1e-3:
+        return np.empty((0, 2))
+    if cap == "square":
+        return np.array([p + n * hw + t * hw, p - n * hw + t * hw])
+    k = int(min(24, max(4, hw * 1.5)))
+    th = np.linspace(0.0, math.pi, k + 2)[1:-1]
+    # sweep from +n through +t to -n
+    return p + np.outer(np.cos(th), n * hw) + np.outer(np.sin(th), t * hw)
+
+
 def _poly(points, closed=False):
     p = skia.Path()
     pts = np.asarray(points, dtype=float)
@@ -504,21 +710,30 @@ class Arrow(Shape):
         L = m.getLength()
         if L <= 0:
             return
-        hs = self.head if self.head is not None else max(16.0, self.stroke_width * 4.2)
+        self.__dict__["_t"] = rc.t
+        hs = self.head if self.head is not None else max(16.0, self.stroke_width * 4.4)
         d0, d1 = self.draw_start * L, self.draw_end * L
         vis = d1 - d0
         k = min(1.0, vis / (hs * 1.6)) if hs > 0 and vis < hs * 1.6 else 1.0
         hs_k = hs * k
         seg = skia.Path()
-        s0 = d0 + (hs_k * 0.7 if self.both else 0)
-        s1 = d1 - hs_k * 0.7
+        s0 = d0 + (hs_k * 0.6 if self.both else 0)
+        s1 = d1 - hs_k * 0.6
+        along = isinstance(self.stroke, C.Gradient) and self.stroke.kind == "along"
+        solid = not isinstance(self.stroke, C.Gradient)
+        # translucent arrows are drawn opaque into one layer that is then faded, so the shaft / head overlap
+        # never shows as a darker blob
+        layer_a = a * self.stroke_opacity * (C.rgba(self.stroke)[3] if solid else 1.0)
+        layered = layer_a < 0.999
+        spec = (*C.rgba(self.stroke)[:3], 1.0) if solid and layered else self.stroke
+        sa = 1.0 if layered else a * self.stroke_opacity
         paint = skia.Paint(AntiAlias=True, Style=skia.Paint.kStroke_Style, StrokeWidth=self.stroke_width)
         paint.setStrokeCap(skia.Paint.kRound_Cap)
-        self._set_paint(paint, self.stroke, a * self.stroke_opacity)
+        self._set_paint(paint, spec, sa)
         if self.dash:
-            paint.setPathEffect(skia.DashPathEffect.Make([float(v) for v in self.dash], 0))
+            paint.setPathEffect(skia.DashPathEffect.Make([float(v) for v in self.dash], self._phase()))
         head = skia.Paint(AntiAlias=True)
-        self._set_paint(head, self.stroke, a * self.stroke_opacity)
+        heads = []
         hp = skia.Path()
         for dist, sign in ([(d1, 1.0)] + ([(d0, -1.0)] if self.both else [])) if hs > 0 else []:
             r = m.getPosTan(dist)
@@ -528,13 +743,27 @@ class Arrow(Shape):
             tx, ty = tan.x() * sign, tan.y() * sign
             nx, ny = -ty, tx
             bx, by = pos.x() - tx * hs_k, pos.y() - ty * hs_k
-            w = hs_k * 0.52
+            w = hs_k * 0.5
+            # a slightly swept-back head: reads as drawn, not as a stamped triangle
             hp.moveTo(pos.x(), pos.y())
             hp.lineTo(bx + nx * w, by + ny * w)
+            hp.lineTo(pos.x() - tx * hs_k * 0.78, pos.y() - ty * hs_k * 0.78)
             hp.lineTo(bx - nx * w, by - ny * w)
             hp.close()
+            heads.append(sign)
+        if along:
+            cs = self.stroke.colors
+            self._set_paint(head, cs[-1] if heads and heads[0] > 0 else cs[0], sa)
+        else:
+            self._set_paint(head, spec, sa)
         if s1 > s0:
             m.getSegment(s0, s1, seg, True)
+        if layered:
+            b = path.getBounds()
+            e = hs + self.stroke_width + 3 * self.glow + 4
+            lp = skia.Paint()
+            lp.setAlphaf(max(0.0, layer_a))
+            canvas.saveLayer(skia.Rect.MakeLTRB(b.left() - e, b.top() - e, b.right() + e, b.bottom() + e), lp)
         if self.glow > 0:
             for sigma, kk in ((self.glow, 0.55), (self.glow * 0.35, 0.5)):
                 for src, pth in ((paint, seg), (head, hp)):
@@ -543,10 +772,17 @@ class Arrow(Shape):
                     g.setImageFilter(skia.ImageFilters.Blur(sigma, sigma))
                     g.setBlendMode(skia.BlendMode.kPlus)
                     canvas.drawPath(pth, g)
-        canvas.drawPath(seg, paint)
-        if hs_k > 0:
-            head.setPathEffect(skia.CornerPathEffect.Make(hs_k * 0.12))
+        if along and s1 > s0:
+            self._ribbon(canvas, sa, self.stroke, span=(s0, s1))
+        else:
+            canvas.drawPath(seg, paint)
+        if hs_k > 0 and not hp.isEmpty():
+            fx = skia.CornerPathEffect.Make(hs_k * 0.1)
+            if fx is not None:
+                head.setPathEffect(fx)
             canvas.drawPath(hp, head)
+        if layered:
+            canvas.restore()
 
 
 class Polygon(Shape):

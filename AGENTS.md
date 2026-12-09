@@ -22,16 +22,22 @@ class Mix(PieStory):
 | Story | You give | `beats` |
 |---|---|---|
 | `PieStory` | `data={"A": 40,..}`, `inner`, `fmt` | `[(slice, caption)]` |
-| `BarStory` | `data={"A": 12,..}` or a race `{"1960": {...}, "1980": {...}}` | `[(bar or (bar, bar), caption)]` |
-| `LineStory` | `series={"name": [..]}`, `x=[labels]` | `[(x label or index, caption)]` |
+| `BarStory` | `data={"A": 12,..}` or a race `{1960: {...}, 1980: {...}}` | `[(bar or (bar, bar), caption[, note])]` |
+| `LineStory` | `series={"name": [..]}`, `x=[years or labels]` | `[(x, caption[, note])]` |
+| `AreaStory` | `series={"A": [..]}` (first = bottom), `x=[years]`, `mode="stack"\|"share"\|"stream"` | `[(layer or (layer, layer), caption[, note])]` |
+| `ScatterStory` | `data={"A": (x, y, size, group)}` or states `{1990: {..}, 2020: {..}}`, `log_x`, `x_label`, `y_label` | `[(point, caption[, note])]` |
+| `SlopeStory` | `data={"A": (before, after)}`, `left`, `right` | `[(item or (a, b), caption)]` |
+| `WaffleStory` | `data={"A": 30.3,..}` (of 100), `unit="1 square = 1% of .."`, `colors` | `[(category or (a, b), caption)]` |
+| `HistogramStory` | `values=[..]`, `labels`, `step`, `range`, `unit="1 dot = 1 country"`, `mark=(v, "label")` | `[((lo, hi) or name, caption[, note])]` |
 | `PlotStory` | `def f(self, x)`, `x=(min,max,step)`, `y=(..)`, `formula=r"tex"` | `[(x value, caption)]` |
 | `TimelineStory` | `events=[(when, title, detail), ...]` (pans when long) | — |
 | `NumberStory` | `value`, `fmt`, `label`, `start` | `[caption, ...]` |
 | `QuoteStory` | `text`, `author`, `highlight="phrase"` | — |
 
 All take `duration`, `palette`, `intro`, `outro`. Captions accept `**bold**` and `[text](accent2)`.
+A beat's optional 3rd item is a short note drawn on the chart with a leader line.
 Render one file of several stories as one video: `python -m tamba render file.py --join`.
-Example: `examples/stories.py` (a 68 s explainer in 60 lines).
+Examples: `examples/stories.py` (a 68 s explainer in 60 lines), `examples/14_data_story.py`.
 
 ## Level 2 — your own Scene
 
@@ -59,10 +65,12 @@ python -m tamba render my_video.py -q draft     # fast 540p30 preview; prints la
 python -m tamba check my_video.py --timeline    # TEXT only: problems + what happens when. No pixels, no tokens wasted.
 python -m tamba sheet my_video.py -n 6          # ONE image, 6 frames across the video (--times 2,7.5 for exact moments)
 python -m tamba render my_video.py              # final 1080p60 -> out/my_video.mp4
+python -m tamba render file.py --join --xfade 0.6   # several scenes -> one video, cross-faded
 ```
 
 `render` already reports off-frame / overlapping text and timing overruns (lines starting with `!`), so a clean
 render needs no separate check. Look at a `sheet` only when the look itself is in question.
+hd and up add a light motion blur only where things move (`--motion-blur 0` or `motion_blur = 0` turns it off).
 `python -m tamba api <Name>` documents any class; `python -m tamba list presets|eases|colors|palettes|fonts|icons <word>`;
 `python -m tamba doctor` reports the environment. Errors name the valid options.
 
@@ -73,6 +81,7 @@ render needs no separate check. Look at a `sheet` only when the look itself is i
 - One palette per video; colour marks with `ACCENT`, `ACCENT2`, `palette(n)`, `series(n)`; text stays `FG`/`SOFT`/`MUTED`.
 - Flat `#151515` background, no vignette, no bloom; `glow=` only as a small accent (4-14) on a few marks.
 - Thin marks, hairline grids, direct labels, one idea on screen at a time; keep something moving.
+- Diagrams stay grey until something happens: colour marks activity (a pulse, a lit path). 1-2 word tags; let pulses show the flow instead of captions.
 
 ## Nodes
 
@@ -82,57 +91,87 @@ Read: `.center .top .bottom .left .right .corner(UL) .width .height`. Directions
 Props (set or tween): `x y scale rotation opacity blur z visible`; `fixed=True` ignores the camera.
 `Group(a, b).arrange(RIGHT, gap)` / `.grid(cols, gap)`; `group[i]`, `group[1:3]`.
 
-Shapes — kwargs `fill stroke stroke_width glow dash round shadow`:
+Shapes — kwargs `fill stroke stroke_width glow dash round shadow taper flow`:
 `Circle(r) Dot(r) Ellipse(w,h) Rect(w,h,r) Line(a,b) Arrow(a,b,bend=0.3) Arc(r,start,end) Sector(r,start,end,inner) Ring(r,width)
 Polygon(pts) RegularPolygon(n,r) Star(n,r) Curve(pts) Polyline(pts) Parametric(fn,t=(0,TAU)) Brace(a,b) Path("M0 0 L..",size=)
 Icon("rocket",size) Image("f.png",width=)`; `Dynamic(lambda t: node)` rebuilds each frame; `Custom(lambda canvas, t: ...)` is raw Skia.
+Stroke craft: `stroke=along(ACCENT, ACCENT2)` colours along the line; `taper=0.3` (thin ends) / `(0, 1)` (comet);
+`dash=(12, 8), flow=60` makes dashes travel (or tween `dash_offset`). `node.clip = Circle(300)` /
+`node.mask = Circle(300, fill=radial(WHITE, alpha(WHITE, 0)))` reveal through a shape (scene coords; tween the shape).
 
 Text: `Text("plain **bold** *italic* `mono` [coloured](accent)", size=48, color=FG, weight=500, max_width=900, align="left")`.
+`max_width` wraps into balanced lines (`wrap="balance"|"pretty"|"greedy"`); ALL CAPS get letter-spacing; `Text(.., path=curve)` sets type on a curve.
 Styles `Title Heading Subtitle Body Label Caption Quote Mono Display`. Pieces `.chars .words .lines .find("word")`.
 `Counter(0, "{:,.0f}")` + `.to(value=1200)` (`fmt` may be `"compact"` or a function). `Math(r"\frac{a}{b}", size=64)`;
-`Math("a^2", "+", "b^2")` gives `.part("b^2")`. `Code(src, lang="python")`.
+`Math("a^2", "+", "b^2")` gives `.part("b^2")`, `eq.highlight("b^2", color=ACCENT2)`, `eq.reset()`.
+`Code(src, lang="python")`: `.reveal_lines((1, 3))`, `.highlight((2, 3))` (dims the rest), `.reset()`, `.diff(new_src)`.
 Fonts: Inter by default; `font="serif"|"mono"|"display"|"Any Family"|"file.ttf"` per text or `font = ".."` on the Scene.
 `python -m tamba font add "Fraunces"` fetches a Google Font into `./fonts`; any `.ttf` there works by family name.
 
 ## Motion
 
 - `node.enter("rise")` / `node.exit("fade")` — options `dur ease delay lag by="chars"|"words"|"lines"|"children" order="center"|"edges"|"random"`.
-  enter: `fade rise drop pop grow zoom blur spin draw wipe from_left from_right from_top from_bottom`;
+  enter: `fade rise drop pop grow zoom blur spin draw wipe from_left from_right from_top from_bottom`,
+  `slide slide_up slide_down slide_left slide_right` (masked: out from behind its own edge; also exits);
   text: `chars words lines typewriter write mask scramble`; exit: `fade fall rise shrink zoom blur wipe undraw to_left ..`.
   Charts and components have their own `enter()` — call it with no arguments.
+  `order=` also takes `"left" "right" "top" "bottom" "out" "in"`, a point or a node: a spatial wave (`grid.enter("pop", order="out")`).
+  `stagger(*[t.to(rotation=90, ease="spring") for t in tiles], lag=0.02, order=tiles[0])` waves any animations.
 - `node.to(x=200, opacity=0.4, fill=RED, scale=1.2, dur=0.8, ease="out_cubic")` tweens any property (`dx= dy=` relative).
   `node.animate(0.8).next_to(other, DOWN)` tweens the result of layout calls.
 - `morph(a, b)`: any node into any other; for Text / Math it keeps the glyphs they share and cross-fades the rest.
-- Emphasis `.pulse() .wiggle() .shake() .flash(color)`. `Trail(node)` adds a fading tail to anything that moves.
+- Emphasis `.pulse() .wiggle() .shake() .flash(color) .ripple() .trace()`; `spotlight(a, b)` dims everything else, `spotlight()` restores.
+  Idle loops (return the node, run until `.still()`): `.float(amp, period) .breathe(0.04) .sway(deg) .spin(period) .orbit(center)`.
+  `node.to(x=.., smear=0.3)` stretches along fast moves; `follow(group, dx=400)` moves with follow-through;
+  `MoveAlong(node, shape_or_points, rotate=True, end=2)` follows a path. `Trail(node)` adds a fading tail to anything that moves.
   `Pen(shape, dur=)` puts a bright head on a line while it draws (charts do this themselves).
 - `v = Var(0); self.play(v.to(1, dur=2))` drives custom logic; `node.always(lambda n, t: ...)` runs every frame.
-- Camera: `self.camera.to(x=, y=, zoom=, dur=)`, `.focus(node, zoom=2)`, `.fit(node)`, `.reset()`.
+- Camera: `self.camera.to(x=, y=, zoom=, rotation=, dur=)`, `.focus(node, zoom=2)`, `.fit(node)`, `.reset()`;
+  `.follow(node, zoom=1.6, lag=0.3)` / `.unfollow()` tracks a moving node; `.shake(14)` on impacts; `.drift()` a slow hand-held float.
+- Beats: `self.play(self.transition("push"), next.enter())` swaps the screen (`push slide wipe zoom fade`; `direction=LEFT`).
   `self.clear()` exits everything; `self.dim(a, b)` / `self.undim(a, b)`.
-- Eases: `smooth` (default) `out_cubic out_quart out_expo out_back in_out_sine linear spring out_bounce` ...
+- Eases: `smooth` (default) `emphasized` (entrances) `accelerate` (exits) `swift` (wipes, big moves) `spring settle anticipate`
+  `out_cubic out_quart out_expo out_back in_out_sine linear` ..., `"spring(0.3)"`, `"bezier(.2,0,0,1)"`.
 
 ## Charts, data, generative
 
-- `BarChart({...}, width, height, horizontal=False, sort=False, colors={"A": ACCENT2})`: `.highlight("A", color=)`, `.unhighlight()`, `.set_values({...}, dur=2)`.
-- `PieChart({...}, radius, inner=0.8)`: `.highlight("A")`, `.reset()`. `LineChart({"name": [..]}, x=[..])`. `Timeline([(when, title, sub)], width)`. `Table(rows)`.
+- `BarChart({...}, width, height, horizontal=False, sort=False, colors={"A": ACCENT2})`: `.highlight("A", color=)`, `.unhighlight()`,
+  `.set_values({...}, dur=2)` (`sort=True` re-ranks as bars pass), `.annotate("A", "note")`, `.ref(value, "average")`.
+- `PieChart({...}, radius, inner=0.8)`: `.highlight("A")`, `.reset()`. `Timeline([(when, title, sub)], width)`. `Table(rows)`.
+- `LineChart({"name": [..]}, x=[years])` / `AreaChart({"A": [..]}, x=[years], mode="stack"|"share"|"stream")`: series labelled at their
+  ends (no legend); `.highlight("A")`, `.annotate(x, "note", series=)`, `.band(x0, x1, "label")`, `.ref(y, "label")`.
+- `ScatterChart({"A": (x, y, size, group)}, log_x=True, x_label=, y_label=)`: `.set_data({...}, dur=2)` glides, `.highlight("A")`.
+  `SlopeChart({"A": (before, after)}, left=, right=, change=True)`, `Waffle({"A": 30,..}, unit="1 square = 1%")`,
+  `Histogram(values, step=, unit="1 dot = 1 country")` (dots drop into bins; `.highlight(lo, hi)`).
+- Annotations appear when played: `self.play(chart.annotate("B", "3x the average"))`; `ax.band(a, b, "label")`, `ax.ref(y=, label=)`.
 - `Axes(x=(min,max,step), y=(..), width, height)`: `ax.plot(fn)`, `.area(fn,a,b)`, `.riemann(fn,a,b,n)`, `.tangent(fn,x)`, `.tracker(fn,x)` (tween `u`),
   `.dot(x,y)`, `.vline(x)`, `.label(x,y,"t")`, `.c2p(x,y)`.
 - `Surface(lambda x, y, t: z, x=(-9,9), y=(-9,9), size=1500)`: animated 3D wireframe; tween `yaw pitch zscale reveal_r`.
 - `Points(array_or_fn, connect=True, size=2, unit=px_per_unit, glow=5)`: 10k+ dots or one long 3D curve (GPU); tween `yaw pitch draw_end`.
 - `Stat(label, value, fmt, delta="+12%")`, `ProgressRing(0.7)`, `ProgressBar(0.4)`, `Legend([(name, colour)])`.
-- Diagrams: `Box("API", icon="server", sub="detail")`, `connect(a, b, bend=0.2)`, `callout(node, "text", UR)`,
+- `FlowField(8000, radius=480)`: thin luminous trails on a noise current (GPU); tween `swirl pull drift window density eddy` for phases.
+  `Blob(240, rings=12)`, `Ribbon(1500)`, `Ridges(1100, 640)`, `Lissajous(3, 2)`, `Rose(5/3)`, `Spiro(5, 3, 5)`; `noise(x, y, t)`, `curl(x, y, t)` (numpy).
+- Diagrams lay themselves out: `g = Graph({"You": "monitor", "API": "server", "DB": "database"}, [("You", "API"), ("API", "DB")])`
+  (key = tag, value = icon; `layout="layered"|"tree"|"force"|"circle"|"grid"`, `direction=RIGHT|DOWN`). `g["API"]`, `g.edge(a, b)`.
+  `g.enter()` grows it; `g.pulse(a, b, color)` sends light along the route (nodes ping); `g.send(a, b)`; `g.path(a, b)` traces and keeps it lit;
+  `g.highlight(*keys)` / `g.reset()`; `g.stream(3, route=(a, b))` keeps traffic flowing.
+  `Flow("monitor", ("server", "API"), ["cpu", "cpu"], "database")` (lists fan out); `Tree({"root": {"a": ["a1", "a2"], "b": None}})`;
+  `Stack([("app-window", "App"), ("cpu", "Runtime")])` + `.focus(i)`. Parts: `Tile("database", "Postgres")`, `Edge(a, b, route="curved"|"ortho")` + `.send()`.
+- Label with icons, not sentences: `tag(node, "Earth", icon="globe")`. Also `Box("API", icon="server")`, `connect(a, b)`, `callout(node, "text", UR, icon=)`,
   `underline(n)`, `outline(n)`, `marker(n)`, `strike(n)` (enter with `"draw"` / `"wipe"`).
 
 ## Colour
 
 Palettes: `aurora` (blue-cyan-yellow-pink) `ember` (red-orange-cream) `glacier` (blue-ice) `meadow` (green-lime-cream)
-`dusk` (violet-pink-amber) `paper` (greys + one red), or a list of hex. `ACCENT`/`ACCENT2` follow it; `palette(n)`, `series(n)`.
+`dusk` (violet-pink-amber) `tide` (teal-seafoam, coral accent) `orchid` (indigo-blush) `slate` (cool greys + blue) `paper` (greys + one red), or a list of hex. `ACCENT`/`ACCENT2` follow it; `palette(n)`, `series(n)`.
 Ink `FG SOFT MUTED DIM LINE GRID SURFACE BG`; hues `RED ORANGE YELLOW LIME GREEN TEAL CYAN BLUE INDIGO PURPLE PINK`.
-`gradient(a, b, angle=90)`, `radial(a, b)`, `sweep(..)`, `alpha(c, 0.3)`, `mix(a, b, 0.5)`, `lighten(c)`, `darken(c)`.
+`gradient(a, b, angle=90)`, `radial(a, b)`, `sweep(..)`, `along(a, b)` (strokes), `alpha(c, 0.3)`, `mix(a, b, 0.5)`, `lighten(c)`, `darken(c)`.
 
 ## Gotchas
 
 - `duration` is a hard cut; the render report warns when `build()` runs long or leaves a long static hold.
 - `text.find("word")` and slices are selections: animate or style them, never `add` them.
 - Move things every frame with `always`; change numbers with a `Counter` / `Var` tween, not by rebuilding text.
+- `always(lambda n, t: ...)` runs at every motion-blur sub-frame; to follow a fast node use the `(n, t)` form.
 - Do not name a scene after a tamba class (`Curve`, `Line`, `Text` ...). Math is mathtext, not full LaTeX (no `\begin{}`).
 - Icons: `python -m tamba list icons <word>`. Worked examples of every pattern: `examples/` (~40 lines each).

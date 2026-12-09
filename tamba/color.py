@@ -51,6 +51,9 @@ PALETTES = {
     "meadow": (["#2E9070", "#58B46A", "#A9CF60", "#E4DD7C", "#F8F4D2"], "#A9CF60", "#F8F4D2"),
     "dusk": (["#5A5CD8", "#9A5FE3", "#E0589B", "#FF8B5C", "#FFD37C"], "#E0589B", "#FFD37C"),
     "paper": (["#6F6B63", "#A49F94", "#D6D0C3", "#F4F0E6"], "#F4F0E6", "#E5533D"),
+    "tide": (["#1E6C8C", "#2A9C9B", "#4FC6B6", "#9DE2CD", "#EAF7EE"], "#4FC6B6", "#FF8A6B"),
+    "orchid": (["#4A4FC4", "#7653D3", "#AE5BC9", "#E08ABD", "#F8D9E4"], "#AE5BC9", "#F8D9E4"),
+    "slate": (["#525C69", "#7E8998", "#B3BCC7", "#E7EBEF"], "#E7EBEF", "#4A93EA"),
 }
 ACCENT = "accent"        # symbolic: resolved against the active palette when drawn
 ACCENT2 = "accent2"
@@ -247,15 +250,37 @@ class Gradient:
         self.angle = angle
         self.stops = stops
 
+    def oklab_stops(self, a: float = 1.0, sub: int = 6):
+        """(colours, positions) with extra stops between each pair, so Skia's sRGB lerp follows the OKLab path."""
+        src = self.colors
+        pos = list(self.stops) if self.stops and len(self.stops) == len(src) else \
+            [i / max(len(src) - 1, 1) for i in range(len(src))]
+        if len(src) == 1:
+            src, pos = src * 2, [0.0, 1.0]
+        key = (tuple(src), tuple(pos), sub)
+        hit = _stops_cache.get(key)
+        if hit is None:
+            cols, ps = [src[0]], [pos[0]]
+            for i in range(len(src) - 1):
+                c0, c1, p0, p1 = src[i], src[i + 1], pos[i], pos[i + 1]
+                close = sum(abs(u - v) for u, v in zip(c0, c1)) < 0.02 or p1 - p0 < 1e-4
+                for k in range(1, 1 if close else sub):
+                    cols.append(mix(c0, c1, k / sub))
+                    ps.append(p0 + (p1 - p0) * k / sub)
+                cols.append(c1)
+                ps.append(p1)
+            if len(_stops_cache) > 512:
+                _stops_cache.clear()
+            hit = _stops_cache[key] = (cols, ps)
+        cols, ps = hit
+        return [skia.Color4f(c[0], c[1], c[2], max(0.0, min(1.0, c[3] * a))).toColor() for c in cols], ps
+
     def shader(self, rect: skia.Rect, a: float = 1.0):
-        cols = [skia.ColorSetARGB(round(max(0.0, min(1.0, c[3] * a)) * 255), round(c[0] * 255), round(c[1] * 255), round(c[2] * 255))
-                for c in self.colors]
+        cols, ps = self.oklab_stops(a)
         cx, cy = rect.centerX(), rect.centerY()
         w, h = max(rect.width(), 1e-3), max(rect.height(), 1e-3)
-        kw = {}
-        if self.stops:
-            kw["positions"] = list(self.stops)
-        if self.kind == "linear":
+        kw = {"positions": ps}
+        if self.kind in ("linear", "along"):
             th = math.radians(self.angle)
             dx, dy = math.cos(th), -math.sin(th)
             half = (abs(dx) * w + abs(dy) * h) / 2
@@ -278,8 +303,20 @@ class Gradient:
                         other.stops if t >= 0.5 else self.stops)
 
 
+_stops_cache: dict = {}
+
+
 def gradient(*colors, angle=0.0, stops=None) -> Gradient:
     return Gradient("linear", colors, angle, stops)
+
+
+def along(*colors, stops=None) -> Gradient:
+    """Stroke colour that changes ALONG the line, start -> end: Curve(pts, stroke=along(ACCENT, ACCENT2)).
+
+    Works with draw_end (the visible part keeps its final colours) and taper. A fill falls back to left -> right.
+    Alpha stops fade the line: along(alpha(ACCENT, 0), ACCENT) is a comet tail.
+    """
+    return Gradient("along", colors, 0.0, stops)
 
 
 def radial(*colors, stops=None) -> Gradient:

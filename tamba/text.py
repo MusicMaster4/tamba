@@ -333,7 +333,11 @@ class Text(Group):
     """Text("Hello **world**", size=64, color=FG, weight=500, font="sans"|"serif"|"mono"|"display"|"Any Family"|"file.ttf")
 
     Markup: **bold**  *italic*  `mono`  [text](colour).   "\\n" breaks lines; max_width wraps.
+    wrap: "balance" (even lines; default for centred text) | "pretty" (no one-word last line; default otherwise)
+          | "greedy".   tracking: letter-spacing in em (auto: tighter for big Inter, looser for ALL CAPS).
     align: "left" | "center" | "right" (multi-line).  anchor: which side stays put when the text changes.
+    upper=True sets caps with case-sensitive punctuation.  tabular=True: equal-width digits.
+    path=shape or [(x, y), ...]: set the text along a curve (baseline on the curve; path_at=0..1 slides it).
     .chars / .words / .lines give the pieces; .find("word") selects a substring.
     """
 
@@ -341,7 +345,7 @@ class Text(Group):
 
     def __init__(self, text="", size=48.0, color=None, font=None, weight=500, italic=False, align="center",
                  max_width=None, line_height=1.3, tracking=None, anchor="center", tabular=False,
-                 markup=True, upper=False, features=None, spans=None, **kw):
+                 markup=True, upper=False, features=None, spans=None, wrap=None, path=None, path_at=None, **kw):
         Group.__init__(self)
         self._text = str(text)
         self._size = float(size)
@@ -350,9 +354,13 @@ class Text(Group):
         self.align, self.max_width, self.line_height = align, max_width, line_height
         self.tracking, self.anchor, self.markup, self.upper = tracking, anchor, markup, upper
         self.spans = spans      # [(text, {color, bold, italic, font})] bypasses markup
+        self.wrap = wrap        # None (auto) | "balance" | "pretty" | "greedy"
+        self.text_path, self.path_at = path, path_at
         self.features = dict(features or {})
         if tabular:
             self.features["tnum"] = True
+        if upper:
+            self.features.setdefault("case", True)   # punctuation / dashes sit at cap height
         self.plain = ""
         self.lines, self.words, self.chars = [], [], []
         self._layout()
@@ -419,7 +427,11 @@ class Text(Group):
         cap = base.cap * size / base.upem
         trk = self.tracking
         if trk is None:
-            if ALIASES.get(self.font, self.font) == "Inter":
+            letters = [ch for sp_, _ in spans for ch in sp_ if ch.isalpha()]
+            if len(letters) >= 2 and all(ch.isupper() for ch in letters) and self.font != "mono":
+                # all caps need air between the letters (more when small)
+                trk = 0.07 if size < 30 else 0.05 if size < 48 else 0.03 if size < 90 else 0.01
+            elif ALIASES.get(self.font, self.font) == "Inter":
                 trk = -0.022 if size >= 60 else -0.012 if size >= 34 else 0.0
             else:
                 trk = -0.012 if size >= 60 and self.font != "mono" else 0.0
@@ -453,8 +465,10 @@ class Text(Group):
 
         fb = None
         lines = []  # each: list of (glyph_records, width)
+        mode = self.wrap or ("balance" if self.align == "center" else "pretty")
+        maxw = None if self.text_path is not None else self.max_width
         for para in paras:
-            line, lw = [], 0.0
+            items = []
             for w in para:
                 recs, pen = [], 0.0
                 i = 0
@@ -482,14 +496,16 @@ class Text(Group):
                         pen += a
                     i = j
                 ww = pen - (trk_px if recs else 0.0)
-                add = (space if line else 0.0) + ww
-                if self.max_width and line and lw + add > self.max_width and recs:
-                    lines.append((line, lw))
-                    line, lw = [], 0.0
-                    add = ww
-                line.append((recs, ww, lw + add - ww))
-                lw += add
-            lines.append((line, lw))
+                items.append((recs, ww))
+            for idx in _wrap([ww for _, ww in items], space, maxw, mode):
+                line, lw = [], 0.0
+                for i in idx:
+                    recs, ww = items[i]
+                    if line:
+                        lw += space
+                    line.append((recs, ww, lw))
+                    lw += ww
+                lines.append((line, lw))
 
         n = len(lines)
         LH = size * self.line_height
@@ -524,6 +540,46 @@ class Text(Group):
                     g._grad_rect = skia.Rect.MakeLTRB(block[0] - gx, block[1] - gy, block[2] - gx, block[3] - gy)
                     self.chars.append(g)
         self._cap, self._lh = cap, LH
+        if self.text_path is not None:
+            self._on_path()
+
+    def _on_path(self):
+        """Re-seat every glyph on the curve: baseline on the path, upright along its tangent."""
+        import math
+        src = self.text_path
+        if isinstance(src, Shape):
+            sp = skia.Path()
+            src.path.transform(src._world(), sp)
+        else:
+            from .shapes import _smooth
+            sp = _smooth(src)
+        m = skia.PathMeasure(sp, False)
+        L = m.getLength()
+        gl = [(g, ln.x + wd.x + g.x) for ln in self.lines for wd in ln.children for g in wd.children]
+        if not gl or L <= 0:
+            return
+        x0 = min(x - g._box.width() / 2 for g, x in gl)
+        x1 = max(x + g._box.width() / 2 for g, x in gl)
+        W = x1 - x0
+        at = self.path_at
+        if at is None:
+            at = {"left": 0.0, "right": 1.0}.get(self.align, 0.5)
+        s0 = (L - W) * at
+        for ln in self.lines:
+            ln.x = ln.y = 0.0
+            for wd in ln.children:
+                wd.x = wd.y = 0.0
+        h = self._cap / 2
+        for g, x in gl:
+            r = m.getPosTan(max(0.0, min(L, s0 + (x - x0))))
+            if r is None:
+                continue
+            pos, tan = r
+            th = math.atan2(-tan.y(), tan.x())
+            g.x = pos.x() - math.sin(th) * h
+            g.y = -pos.y() + math.cos(th) * h
+            g.rotation = math.degrees(th)
+            g._grad_rect = None
 
     def _own_bounds(self):
         if self.chars:
@@ -543,6 +599,51 @@ class Text(Group):
 
     def __repr__(self):
         return f"<Text {self.plain[:28]!r}>"
+
+
+def _greedy(ws, space, W):
+    out, cur, lw = [], [], 0.0
+    for i, w in enumerate(ws):
+        add = (space if cur else 0.0) + w
+        if cur and lw + add > W + 1e-6:
+            out.append(cur)
+            cur, lw = [], 0.0
+            add = w
+        cur.append(i)
+        lw += add
+    out.append(cur)
+    return out
+
+
+def _wrap(ws, space, maxw, mode="balance"):
+    """Line breaks (lists of word indices) for words of widths ws.
+
+    greedy: fill each line.  balance: same number of lines, but as even as possible (no long line over a stub).
+    pretty: greedy, except a lone last word pulls a partner down with it (no orphans).
+    """
+    if not maxw or len(ws) < 2:
+        return [list(range(len(ws)))]
+    lines = _greedy(ws, space, maxw)
+    if len(lines) < 2 or mode == "greedy":
+        return lines
+    if mode == "balance":
+        n = len(lines)
+        lo, hi = max(ws), float(maxw)
+        if lo >= hi:
+            return lines
+        for _ in range(22):
+            mid = (lo + hi) / 2
+            if len(_greedy(ws, space, mid)) <= n:
+                hi = mid
+            else:
+                lo = mid
+        return _greedy(ws, space, hi)
+    if len(lines[-1]) == 1 and len(lines[-2]) >= 3:
+        moved = lines[-2][-1]
+        if ws[moved] + space + ws[lines[-1][0]] <= maxw:
+            lines[-2] = lines[-2][:-1]
+            lines[-1] = [moved] + lines[-1]
+    return lines
 
 
 def compact(v, digits=1):
