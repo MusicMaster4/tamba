@@ -437,10 +437,10 @@ class Node:
         a._desc = f"{_label(self)}.to({', '.join(props)})"
         return a
 
-    def animate(self, dur=0.6, ease=None, delay=0.0):
-        """Tween the result of layout calls: node.animate(0.8).next_to(other, DOWN).set(fill=RED)."""
+    def animate(self, dur=0.6, ease=None, delay=0.0, arc=0.0):
+        """Tween the result of layout calls: node.animate(0.8).next_to(other, DOWN).set(fill=RED). arc=0.25 bows the move."""
         from .anim import MethodAnim
-        return MethodAnim(self, dur=dur, ease=ease, delay=delay)
+        return MethodAnim(self, dur=dur, ease=ease, delay=delay, arc=arc)
 
     def enter(self, preset=None, **kw):
         """Entrance animation. See PRESETS in AGENTS.md (rise, fade, pop, draw, blur, wipe ...)."""
@@ -480,6 +480,16 @@ class Node:
         """Animation: a bright comet runs once around the outline (keep=True leaves it drawn)."""
         from .presets import trace
         return trace(self, color=color, dur=dur, **kw)
+
+    def squash(self, amount=0.18, dur=0.5, **kw):
+        """Animation: a quick jelly settle in place (squashes on its base, volume kept, one small rebound)."""
+        from .presets import Squash
+        return Squash(self, amount=amount, dur=dur, **kw)
+
+    def burst(self, n=8, color=None, **kw):
+        """Animation: short thin ticks pop out around the node and vanish (spread=140 fans them upward)."""
+        from .presets import burst
+        return burst(self, n=n, color=color, **kw)
 
     def spotlight(self, dim=0.18, dur=0.6, **kw):
         """Animation: dim everything else on screen; spotlight() (the function) with no nodes restores."""

@@ -14,20 +14,26 @@ def listing(what="presets", query=None) -> str:
     if what == "presets":
         from .presets import ENTER, EXIT, TEXT_ALIASES, ORDERS
         return "\n".join([
-            "enter (any node):  " + " ".join(list(ENTER) + ["draw"]),
+            "enter (any node):  " + " ".join(list(ENTER) + ["draw", "land"]),
             "enter (text only): " + " ".join(list(TEXT_ALIASES) + ["mask", "scramble"]),
             "exit:              " + " ".join(list(EXIT) + ["undraw"]),
             "emphasis:          pulse() wiggle() shake() flash(color) ripple() trace() spotlight()"
             "   (spotlight() with no nodes restores)",
+            "weight / accents:  squash(0.18) burst(n=8, spread=360)   enter(\"land\") falls, squashes, settles",
+            "craft (on .to()):  arc=0.25 (bowed path)  lean=8 (tilts into the move)  smear=0.3 (stretches along it)",
+            "holds:             ease=\"steps(6)\"  anim.stepped(12) (any animation on twos; stays crisp under motion blur)",
             "idle loops:        float(amp, period) breathe(amount) sway(deg) spin(period) orbit(center)"
             "   (return the node; .still() stops)",
             "choreography:      stagger(*anims, lag=, order=)  follow(group, dx=.., lag=)  Seq(..)  Par(..)",
+            'type:              typewrite(text, cps=14)  swap(text, "new words")  Roll(0).to(value=..)  text.to(tracking=0.3)',
+            "hand-drawn:        sketch(node, boil=6)  Hatch(shape)  scribble(n) squiggle(n) hand_arrow(a, b) cross_out(n) tick(at)",
+            "beats:             self.transition(\"push\"|\"slide\"|\"wipe\"|\"zoom\"|\"fade\"|\"iris\"|\"clock\"|\"panels\"|\"split\", keep=[..])",
             'options:           dur, ease, delay, lag, by="chars"|"words"|"lines"|"children"|"leaves", reverse,',
             "                   order=" + " ".join(ORDERS),
         ])
     if what == "eases":
         from .easing import EASES
-        return (" ".join(sorted(EASES)) + '\nalso:  "spring(0.3)" (bounce 0..0.6)  "bezier(x1,y1,x2,y2)" (CSS curve)'
+        return (" ".join(sorted(EASES)) + '\nalso:  "spring(0.3)" (bounce 0..0.6)  "bezier(x1,y1,x2,y2)" (CSS curve)  "steps(6)" / "steps(6,out_cubic)" (held poses)'
                 "\npicks: smooth = moves (default)  emphasized = entrances  accelerate = exits  "
                 "swift = wipes / big moves  spring = scale-ins  anticipate = pull back first")
     if what == "colors":
@@ -59,7 +65,7 @@ def listing(what="presets", query=None) -> str:
     if what == "templates":
         from .templates import TEMPLATES
         return "\n".join(f"{k:12s}{v[0]}" for k, v in TEMPLATES.items())
-    return "list what? presets | eases | colors | palettes | fonts | icons [query] | templates"
+    return "list what? presets | eases | colors | palettes | fonts | icons [query] | templates | checks"
 
 
 def _sig(obj):

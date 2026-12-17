@@ -147,6 +147,37 @@ class {cls}(QuoteStory):
         self.wait(1.2)
         self.play(spotlight(), dots.exit("shrink", order="in", lag=0.02))
 '''),
+    "sankey": ("flows between stages, narrated (SankeyStory)", '''class {cls}(SankeyStory):
+    duration = 14
+    palette = "ember"
+    intro = "Where it comes from and where it goes."
+    flows = [("A", "Mid", 30), ("B", "Mid", 20), ("C", "Out 1", 12), ("Mid", "Out 1", 28), ("Mid", "Out 2", 22)]
+    beats = [("Mid", "Most of it passes through [Mid](accent2)."), (("Mid", "Out 2"), "This link is the one to watch.")]
+'''),
+    "bump": ("a ranking over time, narrated (BumpStory)", '''class {cls}(BumpStory):
+    duration = 14
+    palette = "dusk"
+    intro = "How the ranking changed."
+    x = [2019, 2020, 2021, 2022, 2023]
+    data = {{"A": [1, 1, 2, 3, 3], "B": [2, 3, 3, 2, 1], "C": [3, 2, 1, 1, 2], "D": [4, 4, 4, 4, 4]}}
+    beats = [("B", "[B](accent2) fell, then came back to the top."), (("A", "C"), "A and C traded places.")]
+'''),
+    "sketch": ("a hand-drawn diagram: sketch(), hatching, hand annotations", '''class {cls}(Scene):
+    duration = 10
+    palette = "paper"
+
+    def build(self):
+        box = Rect(360, 220, fill=None, stroke=SOFT, stroke_width=2.5)
+        ring = Circle(110, fill=None, stroke=SOFT, stroke_width=2.5).move_to(520, 0)
+        sketch(Group(box, ring).move_to(0, 40), boil=6)                 # drawn by hand, gently boiling
+        self.play(box.enter("draw", dur=0.9), ring.enter("draw", dur=0.9, delay=0.3))
+        hatch = sketch(Hatch(ring, angle=50, gap=14, color=ACCENT2), boil=6)
+        arrow = sketch(hand_arrow(box, ring, bend=0.25, color=ACCENT2), boil=6)
+        self.play(arrow.enter("draw", dur=0.7), hatch.enter("draw", dur=1.2))
+        loop = sketch(scribble(ring, color=ACCENT2), boil=6)
+        self.play(loop.enter("draw", dur=0.8), self.caption("One line of narration."))
+        self.wait(2)
+'''),
     "type": ("kinetic typography", '''class {cls}(Scene):
     duration = 15
     palette = "paper"

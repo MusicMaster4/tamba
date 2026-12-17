@@ -261,9 +261,14 @@ class BarChart(Group):
         """Short label + leader line at the end of bar `key`. Play the result: self.play(chart.annotate("B", ".."))."""
         from .notes import Note
         p = self.tip(key)
+        if direction is None and not self.horizontal and p[1] >= self.h * 0.25:
+            # a tall bar: no room above, so the note leaves sideways from beside the value label (never through it)
+            v, side = self.values[self.index(key)], 1.0 if p[0] < 0 else -1.0
+            if v.visible:
+                p = np.array([p[0] + side * (v.bbox.width / 2 + 2), p[1] - 8 - v._cap / 2])
+            direction = (side, 0)
         if direction is None:
-            direction = RIGHT if self.horizontal else (UP if p[1] < self.h * 0.25 else
-                                                       (1, -1) if p[0] < 0 else (-1, -1))
+            direction = RIGHT if self.horizontal else UP
         size = kw.pop("size", self.size * 0.9)
         n = Note(p, text, direction, length=length or (40.0 if self.horizontal else 48.0), dot=False, size=size, **kw)
         self.notes.add(n)

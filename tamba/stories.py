@@ -17,7 +17,7 @@ import numpy as np
 from . import color as C
 from .anim import Par, Call
 from .charts import (Axes, BarChart, LineChart, PieChart, Timeline, AreaChart, ScatterChart, Waffle, SlopeChart,
-                     Histogram)
+                     Histogram, Sankey, BumpChart)
 from .mathtex import Math
 from .motion import Pen
 from .node import Group, frame, DOWN, LEFT, RIGHT, UP, UL, UR
@@ -34,6 +34,7 @@ class Story(Scene):
     intro = None        # caption shown while the graphic appears
     outro = None        # caption for the closing moment
     beats = ()          # the narration steps; each story documents their shape
+    lint_ignore = ("dead-air",)     # a chart holds still while its caption is read: that is the format
 
     def slots(self, n, tail=1.4):
         """Absolute times at which each of n remaining steps should end, so the story finishes on time.
@@ -500,6 +501,81 @@ class HistogramStory(Story):
             if note and isinstance(keys[0], str):
                 state["note"] = h.annotate(keys[0], note)
                 an.append(state["note"].enter().after(0.4))
+            return an
+        self.run_beats(self.beats, show)
+        self.finish()          # end on the last insight (still highlighted)
+
+
+class SankeyStory(Story):
+    """Where a quantity goes: sources flow through stages into uses.   flows = [("Coal", "Electricity", 35), ...]
+    beats = [("Coal", "caption"), (("Electricity", "Losses"), "caption")]: a node keeps everything flowing into and
+    out of it in colour; an (a, b) flow lights that one ribbon; either way a light then runs along the flow.
+    Options: fmt (value labels), colors = {"Coal": ...}.  Fits landscape and vertical frames.
+    """
+
+    flows = ()
+    fmt = None
+    colors = None
+
+    def build(self):
+        tall = frame.h > frame.w
+        w = min(1640.0, frame.w - 140)
+        h = min(1250.0, frame.h - 640) if tall else min(640.0, frame.h - 440)
+        s = Sankey(self.flows, width=w, height=h, fmt=self.fmt, colors=self.colors, size=28 if tall else 26)
+        s.move_to(0, 60)
+        self.sankey = s
+        self.play(s.enter(dur=max(1.6, min(2.8, self.duration * 0.15))), self.caption(self.intro))
+        self.wait(min(0.8, (self.duration - self.t) / (len(self.beats) + 3)))
+        budget = (self.duration - self.t - 1.4) / max(len(self.beats), 1)
+
+        def show(keys, line, note):
+            link = len(keys) == 2 and (str(keys[0]), str(keys[1])) in s._link
+            an = [s.highlight(tuple(keys)) if link else s.highlight(*keys)]
+            room = budget - 1.3          # a light runs along the flow only when the beat has time for it
+            if room >= 0.7:
+                an.append((s.pulse(*keys, dur=min(1.8, room)) if link else s.pulse(keys[0], dur=min(1.6, room)))
+                          .after(0.45))
+            return an
+        self.run_beats(self.beats, show)
+        self.finish()          # end on the last insight (still highlighted)
+
+
+class BumpStory(Story):
+    """A ranking over time, then a few items in focus.   data = {"Python": [4, 3, 1, 1], ...}   x = [2015, 2018, ...]
+    Ranks (1 = top) by default; rank = True ranks raw values per column (largest first).
+    beats = [("Python", "caption"[, "short note"]), (("Go", "Rust"), "caption")] lift those lines, grey the rest;
+    a note is drawn where the first item makes its biggest move.   Options: left = "names" | "ranks", colors.
+    """
+
+    data = {}
+    x = None
+    rank = False
+    left = "names"
+    colors = None
+
+    def build(self):
+        tall = frame.h > frame.w
+        w = min(1600.0, frame.w - 120)
+        h = min(1200.0, frame.h - 680) if tall else min(660.0, frame.h - 400)
+        b = BumpChart(self.data, x=self.x, rank=self.rank, width=w, height=h, left=self.left, colors=self.colors,
+                      size=28 if tall else 26, stroke_width=3.5)
+        b.move_to(0, 60 if tall else 55)
+        self.bump = b
+        self.play(b.enter(dur=max(1.4, min(2.4, self.duration * 0.13))), self.caption(self.intro))
+        self.wait(min(0.8, (self.duration - self.t) / (len(self.beats) + 3)))
+        state = {"note": None}
+
+        def show(keys, line, note):
+            an = [b.highlight(*keys)]
+            if state["note"] is not None:
+                an.append(state["note"].exit("fade", dur=0.3))
+                state["note"] = None
+            if note:
+                r = b.ranks[b.index(keys[0])]
+                d = np.abs(np.diff(r))
+                j = int(np.argmax(d)) + 1 if len(d) and d.max() > 0 else len(r) - 1
+                state["note"] = b.annotate(j, note, series=keys[0])
+                an.append(state["note"].enter().after(0.45))
             return an
         self.run_beats(self.beats, show)
         self.finish()          # end on the last insight (still highlighted)

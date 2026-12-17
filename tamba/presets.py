@@ -2,12 +2,15 @@
 
 ENTER presets (any node):  fade rise drop from_left from_right from_top from_bottom pop grow zoom blur spin
                            draw wipe wipe_left wipe_up wipe_down slide slide_up/down/left/right show
+                           land (falls in under gravity, squashes on contact, settles)
 Text-only:                 chars words lines typewriter write mask scramble  (plus any preset with by="chars"|"words"|"lines")
 EXIT presets:              fade fall rise shrink zoom blur to_left to_right to_top to_bottom wipe slide_* undraw
 Options: dur, ease, delay, lag (stagger), by ("chars"|"words"|"lines"|"children"|"leaves"),
          reverse / order= stagger order: "center" "edges" "random" "reverse" (by list position) or
          "left" "right" "top" "bottom" "out" "in" / a point / a node (a spatial wave; order alone implies by="children")
-Emphasis: pulse wiggle shake flash ripple trace spotlight;  choreography: follow (+ anim.stagger(order=))
+Emphasis: pulse wiggle shake flash ripple trace spotlight squash burst;  choreography: follow (+ anim.stagger(order=))
+Craft:    node.to(.., arc=0.25) bends a move into an arc, lean=8 tilts into it, smear=0.3 stretches along it;
+          ease="steps(6)" holds poses, anim.stepped(12) runs any animation "on twos"
 """
 from __future__ import annotations
 
@@ -198,6 +201,16 @@ def enter(node, preset=None, by=None, lag=None, dur=None, ease=None, delay=0.0, 
         return _mask(node, dur, ease, delay, lag)
     if preset == "scramble":
         return Scramble(node, dur or 1.2, delay=delay)
+    if preset == "land":
+        by = _auto_by(node, by, lag, order)
+        units = _units(node, by)
+        anims = [Land(u, dur=dur or 0.8, **over) for u in units]
+        if by is None:
+            anims[0].delay += delay
+            return anims[0]
+        par = _staggered(units, anims, order, reverse, _lag(len(anims), by, lag), delay, len(anims))
+        par._adds = (node,)
+        return par
     by = _auto_by(node, by, lag, order)
     if preset == "draw":
         units = node.leaves() if by is None else [l for u in _units(node, by) for l in u.leaves()]
@@ -209,7 +222,7 @@ def enter(node, preset=None, by=None, lag=None, dur=None, ease=None, delay=0.0, 
         par._adds = (node,)
         return par
     if preset not in ENTER:
-        raise _unknown("enter", preset, ENTER, ("draw", "mask", "scramble", *TEXT_ALIASES))
+        raise _unknown("enter", preset, ENTER, ("draw", "land", "mask", "scramble", *TEXT_ALIASES))
     spec = {**ENTER[preset], **over}
     d = spec.pop("d", None)
     if dur is not None:
@@ -595,6 +608,138 @@ class Spotlight(Anim):
 def spotlight(*nodes, dim=0.18, dur=0.6, delay=0.0):
     """Dim everything else on screen: self.play(spotlight(a, b)); self.play(spotlight()) restores."""
     return Spotlight(*nodes, dim=dim, dur=dur, delay=delay)
+
+
+# ------------------------------------------------------------------ weight
+def _jelly(u):
+    """Squash after an impact, 0..1 -> 0: a fast squash, one small stretch past rest (~25%), then still."""
+    if u <= 0.0 or u >= 1.0:
+        return 0.0
+    return math.exp(-3.5 * u) * math.sin(2.6 * math.pi * u) * (1.0 - u) * 2.075
+
+
+def _footing(n):
+    """Half the node's height in its parent's units (to keep its base on the ground while it squashes)."""
+    b = n._local_bounds()
+    return 0.5 * b.height() * abs(n.sy) if b is not None else 0.0
+
+
+class Squash(Anim):
+    """A quick jelly settle in place: the node squashes (volume kept, standing on its base), stretches back a
+    little past rest and settles. node.squash(0.18) — amount is the vertical squash at its deepest."""
+
+    default_ease = "linear"
+
+    def __init__(self, node, amount=0.18, dur=0.5, delay=0.0):
+        super().__init__(dur, None, delay)
+        self.node, self.amount = node, amount
+
+    def begin(self):
+        n = self.node
+        self.base = (n.y, n.sx, n.sy, _footing(n))
+
+    def update(self, a):
+        _squashed(self.node, self.base, 1.0 - self.amount * _jelly(a) if a < 1.0 else 1.0)
+
+
+def _squashed(n, base, k):
+    y, sx, sy, hh = base
+    if k == 1.0:
+        n.y, n.sx, n.sy = y, sx, sy
+    else:
+        n.y, n.sx, n.sy = y - (1.0 - k) * hh, sx / k, sy * k            # area kept: it spreads as it flattens
+
+
+class Land(Anim):
+    """Entrance with weight: the node drops in under gravity, stretching a touch as it falls, squashes on
+    contact (standing on its base) and recovers with one small overshoot. enter("land"); height = fall in px."""
+
+    default_ease = "linear"
+
+    def __init__(self, node, dur=0.8, delay=0.0, height=None, squash=0.16, contact=0.45):
+        super().__init__(dur, None, delay)
+        self.node, self.height, self.amount, self.contact = node, height, squash, contact
+
+    def nodes(self):
+        return list(self._adds) or [self.node]
+
+    def _prepare(self, scene):
+        n = self.node
+        n.visible = True
+        hh = _footing(n)
+        self.base = (n.y, n.sx, n.sy, hh)
+        self.op = n.opacity
+        self.drop = self.height if self.height is not None else max(120.0, min(340.0, 5.0 * hh))
+        self.update(0.0)
+
+    def update(self, a):
+        n, c = self.node, self.contact
+        y, sx, sy, hh = self.base
+        if a < c:
+            f = a / c                                            # free fall: y ~ t^2, fastest at contact
+            n.opacity = self.op * min(1.0, f * 4.0)
+            k = 1.0 + 0.4 * self.amount * f * f                  # stretch along the fall
+            n.y, n.sx, n.sy = y + self.drop * (1.0 - f * f), sx / k, sy * k
+        else:
+            n.opacity = self.op
+            _squashed(n, self.base, 1.0 - self.amount * _jelly((a - c) / (1.0 - c)) if a < 1.0 else 1.0)
+
+
+class Burst(Anim):
+    """A few short thin ticks pop out around a node and vanish: the hand-drawn 'pop' mark next to something that
+    just landed or changed. burst(node, n=8) / node.burst(). spread=140, angle=90 fans them upward only;
+    length (px) and gap (px from the node's edge) default to its size; color defaults to its own ink."""
+
+    default_ease = "linear"
+
+    def __init__(self, node, n=8, color=None, dur=0.55, delay=0.0, length=None, gap=None, width=2.5, angle=90.0,
+                 spread=360.0, glow=0.0):
+        super().__init__(dur, None, delay)
+        self.node, self.n, self.color, self.length, self.gap, self.width = node, int(n), color, length, gap, width
+        self.angle, self.spread, self.glow = angle, spread, glow
+        self.lines = []
+
+    def _prepare(self, scene):
+        self.scene = scene
+
+    def begin(self):
+        from .shapes import Line
+        b = self.node.bbox
+        cx, cy = b.center
+        rx, ry = b.width / 2, b.height / 2
+        size = max(rx, ry)
+        gap = self.gap if self.gap is not None else max(10.0, min(28.0, 0.3 * size))
+        L = self.length if self.length is not None else max(12.0, min(44.0, 0.55 * size))
+        col = _ink(self.node, self.color)
+        full = self.spread >= 359.0
+        host = _host(self.scene, self.node)
+        for i in range(self.n):
+            f = i / self.n if full else (i / max(1, self.n - 1) - 0.5 if self.n > 1 else 0.0)
+            th = math.radians(self.angle + f * self.spread)
+            c, s = math.cos(th), math.sin(th)
+            r0 = math.hypot(rx * c, ry * s) + gap                # just outside the node's box, all round
+            ln = Line((cx + r0 * c, cy + r0 * s), (cx + (r0 + 1.8 * L) * c, cy + (r0 + 1.8 * L) * s), stroke=col,
+                      stroke_width=self.width, glow=self.glow)
+            ln.draw_start = ln.draw_end = 0.0
+            ln.z = getattr(self.node, "z", 0) + 0.5
+            host.add(ln)
+            self.lines.append(ln)
+
+    def update(self, a):
+        head = 1.0 - (1.0 - min(1.0, a / 0.6)) ** 3              # shoots out fast ...
+        tail = max(0.0, (a - 0.18) / 0.82) ** 0.8                # ... and the back end catches up
+        for ln in self.lines:
+            ln.draw_end, ln.draw_start = head, min(head, tail)
+
+    def finish(self):
+        for ln in self.lines:
+            ln.remove_self()
+        self.lines = []
+
+
+def burst(node, n=8, color=None, dur=0.55, delay=0.0, **kw):
+    """Short ticks pop out radially around a node and vanish: self.play(burst(ball)) or ball.burst(n=6)."""
+    return Burst(node, n=n, color=color, dur=dur, delay=delay, **kw)
 
 
 def follow(node, lag=0.05, dur=0.8, ease="standard", delay=0.0, order=None, **props):

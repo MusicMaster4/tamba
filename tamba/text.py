@@ -202,6 +202,14 @@ class Face:
         return [(i.codepoint, i.cluster, p.x_advance, p.x_offset, p.y_offset)
                 for i, p in zip(buf.glyph_infos, buf.glyph_positions)]
 
+    def tnum(self):
+        """None when the font's own tabular figures work, else the fixed digit advance (font units) to fake them."""
+        t = self.__dict__.get("_tn", 0)
+        if t == 0:
+            adv = [a for _, _, a, _, _ in self.shape("0123456789", {"tnum": True})]
+            t = self._tn = None if len(set(adv)) <= 1 else max(adv)
+        return t
+
 
 def _weight(w):
     if isinstance(w, str):
@@ -308,6 +316,73 @@ def parse_markup(s, st=None):
     return out
 
 
+# ------------------------------------------------------------------ smart punctuation
+_SMART = re.compile(r"""['"]|(?<!\.)\.\.\.(?!\.)|(?<![<!-])---?(?![->])|(?<= )-(?= )|(?<=\b[1-9])x(?=\d)"""
+                    r"""|(?<=[1-9]\d)x(?=\d)|(?<=\d )x(?= \d)""")
+_OPENS = frozenset(" \t\n([{<“‘—–-/")
+_ELIDE = re.compile(r"(?:em|tis|twas|til|cause|round|n)\b", re.I)
+
+
+def smarten(s, keep=None):
+    """Typesetter's punctuation: "quotes" -> “quotes”, it's -> it’s, '90s -> ’90s, ... -> …, -- -> —,
+    ' - ' -> ' – ', 3 x 4 / 1920x1080 -> ×.  Feet and inches after a digit (5' 11") stay straight; 0x1F stays.
+    keep: raw indices left alone (code).  Returns (text, map raw index -> new index, or None when 1:1)."""
+    out, reps, pos, p, dq, sq, n = [], [], 0, " ", False, False, len(s)
+    for mt in _SMART.finditer(s):
+        a, b = mt.span()
+        if keep and a in keep:
+            continue
+        if a > pos:
+            out.append(s[pos:a])
+            p = s[a - 1]
+        c, nx = s[a], s[b] if b < n else " "
+        if c == '"':
+            if p in _OPENS:
+                r, dq = "“", True
+            elif p.isdigit() and not dq:
+                r = '"'
+            else:
+                r, dq = "”", False
+        elif c == "'":
+            if p.isalnum() and nx.isalnum():
+                r = "'" if p.isdigit() and nx.isdigit() else "’"
+            elif p.isdigit() and not sq:
+                r = "'"
+            elif p in _OPENS:
+                r = "’" if nx.isdigit() or _ELIDE.match(s, b) else "‘"
+                sq = r == "‘"
+            else:
+                r, sq = "’", False
+        elif c == ".":
+            r = "…"
+        elif c == "-":
+            r = "—" if b - a > 1 else "–"
+        else:
+            r = "×"
+        out.append(r)
+        if b - a > 1:
+            reps.append((a, b))
+        p, pos = r, b
+    if not out:
+        return s, None
+    out.append(s[pos:])
+    m = None
+    if reps:
+        m, pos, j = [], 0, 0
+        for a, b in reps:
+            m.extend(range(j, j + a - pos))
+            j += a - pos
+            m.extend([j] * (b - a))
+            j, pos = j + 1, b
+        m.extend(range(j, j + n - pos))
+    return "".join(out), m
+
+
+def _monospaced(font):
+    f = ALIASES.get(str(font).lower(), str(font)).lower()
+    return "mono" in f or "code" in f
+
+
 class Glyph(Shape):
     """One shaped glyph. Bounds are the cap-height box, so layout ignores descenders."""
 
@@ -334,9 +409,11 @@ class Text(Group):
 
     Markup: **bold**  *italic*  `mono`  [text](colour).   "\\n" breaks lines; max_width wraps.
     wrap: "balance" (even lines; default for centred text) | "pretty" (no one-word last line; default otherwise)
-          | "greedy".   tracking: letter-spacing in em (auto: tighter for big Inter, looser for ALL CAPS).
+          | "greedy".   tracking: letter-spacing in em (auto: tighter for big Inter, looser for ALL CAPS);
+          tweenable without rebuilding the glyphs: title.to(tracking=0.2, dur=1.2) (the side given by align stays put).
     align: "left" | "center" | "right" (multi-line).  anchor: which side stays put when the text changes.
-    upper=True sets caps with case-sensitive punctuation.  tabular=True: equal-width digits.
+    upper=True sets caps with case-sensitive punctuation.  tabular=True: equal-width digits (Counter does this).
+    smart=True (not in monospaced fonts / `code`): "curly" quotes, it’s, … and dashes; .find() takes straight ones.
     path=shape or [(x, y), ...]: set the text along a curve (baseline on the curve; path_at=0..1 slides it).
     .chars / .words / .lines give the pieces; .find("word") selects a substring.
     """
@@ -345,14 +422,15 @@ class Text(Group):
 
     def __init__(self, text="", size=48.0, color=None, font=None, weight=500, italic=False, align="center",
                  max_width=None, line_height=1.3, tracking=None, anchor="center", tabular=False,
-                 markup=True, upper=False, features=None, spans=None, wrap=None, path=None, path_at=None, **kw):
+                 markup=True, upper=False, features=None, spans=None, wrap=None, path=None, path_at=None, smart=True,
+                 **kw):
         Group.__init__(self)
         self._text = str(text)
         self._size = float(size)
         self._color = color if color is not None else C.FG
         self.font, self.weight, self.italic = font or DEFAULT["font"], _weight(weight), italic
         self.align, self.max_width, self.line_height = align, max_width, line_height
-        self.tracking, self.anchor, self.markup, self.upper = tracking, anchor, markup, upper
+        self._trk_user, self.anchor, self.markup, self.upper, self.smart = tracking, anchor, markup, upper, smart
         self.spans = spans      # [(text, {color, bold, italic, font})] bypasses markup
         self.wrap = wrap        # None (auto) | "balance" | "pretty" | "greedy"
         self.text_path, self.path_at = path, path_at
@@ -394,6 +472,19 @@ class Text(Group):
             self._layout()
 
     @property
+    def tracking(self):
+        """Letter-spacing in em as laid out (the automatic value until one is set)."""
+        return self._trk
+
+    @tracking.setter
+    def tracking(self, v):
+        self._trk_user = v
+        if v is None or self.text_path is not None:
+            self._layout()
+        elif v != self._trk:
+            self._retrack(float(v))
+
+    @property
     def color(self):
         return self._color
 
@@ -425,7 +516,7 @@ class Text(Group):
         spans = self.spans if self.spans is not None else parse_markup(text) if self.markup else [(text, {})]
         base = self._style_face({})
         cap = base.cap * size / base.upem
-        trk = self.tracking
+        trk = self._trk_user
         if trk is None:
             letters = [ch for sp_, _ in spans for ch in sp_ if ch.isalpha()]
             if len(letters) >= 2 and all(ch.isupper() for ch in letters) and self.font != "mono":
@@ -435,6 +526,7 @@ class Text(Group):
                 trk = -0.022 if size >= 60 else -0.012 if size >= 34 else 0.0
             else:
                 trk = -0.012 if size >= 60 and self.font != "mono" else 0.0
+        self._trk = trk
         trk_px = trk * size
         space = base.space * size / base.upem + trk_px
 
@@ -443,7 +535,24 @@ class Text(Group):
         for s, st in spans:
             for ch in s:
                 chars.append((ch, st))
-        self.plain = "".join(ch for ch, _ in chars)
+        plain = "".join(ch for ch, _ in chars)
+        self._smap = None
+        if self.smart and _SMART.search(plain) and not _monospaced(self.font):
+            keep = {i for i, (_, st) in enumerate(chars) if st.get("font") and _monospaced(st["font"])} \
+                if any(st for _, st in spans) else None
+            out, m = smarten(plain, keep)
+            if out != plain:
+                self._smap = (plain, m)
+                if m is None:
+                    chars = [(c, st) for c, (_, st) in zip(out, chars)]
+                else:
+                    new = []
+                    for k, (_, st) in enumerate(chars):
+                        if m[k] == len(new):
+                            new.append((out[m[k]], st))
+                    chars = new
+                plain = out
+        self.plain = plain
         paras, cur, word = [], [], []
         for ci, (ch, st) in enumerate(chars):
             if ch == "\n":
@@ -464,6 +573,7 @@ class Text(Group):
         paras.append(cur)
 
         fb = None
+        tab = self.features.get("tnum")
         lines = []  # each: list of (glyph_records, width)
         mode = self.wrap or ("balance" if self.align == "center" else "pretty")
         maxw = None if self.text_path is not None else self.max_width
@@ -490,7 +600,10 @@ class Text(Group):
                     run = "".join(c[1] for c in w[i:j])
                     k = size / use.upem
                     col = st.get("color", None)
+                    fix = use.tnum() if tab else None
                     for gid, cl, adv, xo, yo in use.shape(run, self.features):
+                        if fix and run[cl].isdigit():       # no tnum in this font: centre each digit in a fixed cell
+                            xo, adv = xo + (fix - adv) / 2, fix
                         a = adv * k + trk_px
                         recs.append((use, gid, a, xo * k, yo * k, col, w[i + cl][0], run[cl], pen))
                         pen += a
@@ -540,8 +653,58 @@ class Text(Group):
                     g._grad_rect = skia.Rect.MakeLTRB(block[0] - gx, block[1] - gy, block[2] - gx, block[3] - gy)
                     self.chars.append(g)
         self._cap, self._lh = cap, LH
+        self._spec, self._tpos = (lines, trk_px, space - trk_px, bw, ax), None
         if self.text_path is not None:
             self._on_path()
+
+    def _track_pos(self, T):
+        """Layout x of every line / word / glyph (in tree order) and the glyph boxes, at tracking T px."""
+        lines, t0, sp0, bw0, ax0 = self._spec
+        space, L = sp0 + T, []
+        for line, _ in lines:
+            ws, lw = [], 0.0
+            for i, (recs, _, _) in enumerate(line):
+                if i:
+                    lw += space
+                if recs:
+                    pens, pen = [], 0.0
+                    for r in recs:
+                        pens.append(pen)
+                        pen += r[2] - t0 + T
+                    ws.append((lw, pen - T, pens, recs))
+                    lw += pen - T
+            L.append((lw, ws))
+        bw = max((lw for lw, _ in L), default=0.0)
+        side = self.anchor if self.anchor != "center" else self.align
+        ax = ax0 + {"left": (bw - bw0) / 2, "right": (bw0 - bw) / 2}.get(side, 0.0)
+        xs, boxes, n, h = [], [], len(L), self._cap / 2
+        top = (n - 1) * self._lh / 2 + h
+        for li, (lw, ws) in enumerate(L):
+            lx = {"center": -lw / 2, "left": -bw / 2, "right": bw / 2 - lw}[self.align] + ax + lw / 2
+            gy = li * self._lh - (n - 1) * self._lh / 2
+            xs.append(lx)
+            for wx, ww, pens, recs in ws:
+                wc = wx + ww / 2 - lw / 2
+                xs.append(wc)
+                for pen, r in zip(pens, recs):
+                    xs.append(pen + r[2] / 2 - ww / 2)
+                    l, gx = -r[2] / 2, lx + wc + xs[-1]
+                    boxes.append((skia.Rect.MakeLTRB(l, -h, l + r[2] - t0 + T, h),
+                                  skia.Rect.MakeLTRB(ax - bw / 2 - gx, -top - gy, ax + bw / 2 - gx, top - gy)))
+        return xs, boxes
+
+    def _retrack(self, em):
+        """New letter-spacing without rebuilding the glyphs: each node moves by the change of its layout x, so
+        per-glyph animation offsets (and .chars identity) survive."""
+        old = self._tpos or self._track_pos(self._spec[1])[0]
+        xs, boxes = self._track_pos(em * self._size)
+        self._trk, self._tpos = em, xs
+        nodes = [n for ln in self.lines for n in (ln, *[m for w in ln.children for m in (w, *w.children)])]
+        for n, a, b in zip(nodes, old, xs):
+            if a != b:
+                n.x += b - a
+        for g, (box, grad) in zip(self.chars, boxes):
+            g._box, g._grad_rect = box, grad
 
     def _on_path(self):
         """Re-seat every glyph on the curve: baseline on the path, upright along its tangent."""
@@ -588,14 +751,18 @@ class Text(Group):
 
     # ---------------------------------------------------------------- queries
     def find(self, sub, nth=0):
-        """Glyphs of the nth occurrence of a substring (in the text without markup)."""
-        hay = self.plain
-        i = -1
-        for _ in range(nth + 1):
-            i = hay.find(sub.upper() if self.upper else sub, i + 1)
-            if i < 0:
-                raise ValueError(f"{sub!r} not found in {hay!r}")
-        return Selection([g for g in self.chars if i <= g.ci < i + len(sub)])
+        """Glyphs of the nth occurrence of a substring (text without markup; straight quotes find curly ones)."""
+        sub = sub.upper() if self.upper else sub
+        for hay, m in ((self.plain, None),) + ((self._smap,) if self._smap else ()):
+            i = -1
+            for _ in range(nth + 1):
+                i = hay.find(sub, i + 1)
+                if i < 0:
+                    break
+            if i >= 0 and sub:
+                lo, hi = (i, i + len(sub)) if m is None else (m[i], m[i + len(sub) - 1] + 1)
+                return Selection([g for g in self.chars if lo <= g.ci < hi])
+        raise ValueError(f"{sub!r} not found in {self.plain!r}")
 
     def __repr__(self):
         return f"<Text {self.plain[:28]!r}>"

@@ -30,8 +30,9 @@ class SolarSystem(Scene):
                 p = Group(Ellipse(size * 4.4, size * 1.3, fill=None, stroke=alpha("#E6D29A", 0.75), stroke_width=6), p)
             p.always(lambda n, t, r=r, w=w, ph=ph: n.move_to(r * np.cos(ph + w * t), r * np.sin(ph + w * t)))
             lab = Caption(name, size=26 if not big else 54, color=SOFT)      # sits radially outside its planet
-            lab.always(lambda n, t, r=r + size + (30 if not big else 66), w=w, ph=ph:
-                       n.move_to(r * np.cos(ph + w * t), r * np.sin(ph + w * t)))
+            lab.always(lambda n, t, r=r + size + (16 if not big else 34), hw=lab.width / 2, hh=lab.height / 2, w=w, ph=ph:
+                       n.move_to(*(np.array([np.cos(ph + w * t), np.sin(ph + w * t)])
+                                   * (r + abs(np.cos(ph + w * t)) * hw + abs(np.sin(ph + w * t)) * hh))))
             tail = Trail(p, length=70 if not big else 160, width=3 if not big else 7, color=col)
             bodies.add(p)
             labels.add(lab)

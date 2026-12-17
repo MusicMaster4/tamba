@@ -41,6 +41,8 @@ class Anim:
         self._done = False
         self._adds = ()
         self._u = 0.0
+        if isinstance(ease, str) and ease.startswith("steps("):
+            _clocked(self)
 
     @property
     def total(self):
@@ -49,6 +51,14 @@ class Anim:
     def after(self, seconds):
         """Delay the start: a.after(0.3)."""
         self.delay += seconds
+        return self
+
+    def stepped(self, fps=12):
+        """Hold each pose for 1/fps s, a hand-animated cadence: 12 = 'on twos', 8 = 'on threes'. Chainable, on any
+        animation (Par / Seq / enter() included): node.to(x=300).stepped(12). Poses only change between output
+        frames, so motion blur keeps every hold crisp instead of smearing the jumps."""
+        self._hold = 1.0 / max(1e-3, float(fps))
+        _clocked(self)
         return self
 
     def set_dur(self, d):
@@ -149,6 +159,53 @@ class Seq(Par):
         self._span()
 
 
+def _clock(scene, target):
+    """(R, B) such that target is ticked with R * scene_time + B: found through the Par / Seq that hold it."""
+    def find(a, R, B):
+        if a is target:
+            return R, B
+        if isinstance(a, Par):
+            for o, k in zip(a.offsets, a.anims):
+                hit = find(k, R * a.rate, (B - a.delay) * a.rate - o)
+                if hit:
+                    return hit
+        return None
+    for st, a in scene._active:
+        hit = find(a, 1.0, -st)
+        if hit:
+            return hit
+    return None
+
+
+def _clocked(a):
+    """Tick `a` at the END of the output frame being drawn (and on its held steps, if stepped). Motion blur samples
+    several instants per frame: a held pose that jumped between two of them would show as a double exposure.
+    Installed on the instance only, so every other animation pays nothing."""
+    d = a.__dict__
+    if "_tick" in d:
+        return
+    prep, tick = a._prepare, a._tick
+
+    def prepare(scene):
+        d["_sc"] = scene
+        prep(scene)
+
+    def held(t):
+        sc = d.get("_sc")
+        if sc is not None:
+            rb = d.get("_rb") or _clock(sc, a)
+            if rb:
+                d["_rb"] = rb
+                t = rb[0] * (sc._fi + 1) / sc.fps + rb[1]
+        h = d.get("_hold")
+        if h:
+            lt = t - a.delay
+            if 0.0 <= lt < a.dur - 1e-9:
+                t = a.delay + math.floor(lt / h + 1e-6) * h
+        tick(t)
+    d["_prepare"], d["_tick"] = prepare, held
+
+
 def _subject(a):
     for k in ("node", "target", "_node", "a"):
         n = a.__dict__.get(k)
@@ -228,6 +285,10 @@ class Tween(Anim):
 
     smear=0.3 stretches the node along its direction of travel while it moves fast (and settles back to
     exactly its own shape when it stops) — a subtle cartoon-free sense of speed for big moves.
+    arc=0.25 carries a move along a circular arc instead of a straight line (sagitta as a fraction of the
+    distance; > 0 bows upward, or left for a vertical move, < 0 the other way): things thrown or carried by hand.
+    lean=8 tilts the node into a sideways move by up to 8 degrees at full speed and brings it upright exactly as
+    it stops (with a spring ease it rocks back on the overshoot); the rotational sibling of smear.
     """
 
     def __init__(self, target, props, dur=0.6, ease=None, delay=0.0):
@@ -235,6 +296,8 @@ class Tween(Anim):
         self.target = target
         props = dict(props)
         self.smear = float(props.pop("smear", 0.0) or 0.0)
+        self.arc = float(props.pop("arc", 0.0) or 0.0)
+        self.lean = float(props.pop("lean", 0.0) or 0.0)
         self.props = props
 
     def begin(self):
@@ -260,27 +323,93 @@ class Tween(Anim):
                     s = getattr(o, key)
                     items.append((o, key, s, end, _kind(key, s, end)))
         self.items = items
-        self._sm = None
-        if self.smear and isinstance(t, Node) and not ({"scale", "sx", "sy"} & set(self.props)):
-            mv = {k: e - s for o, k, s, e, _ in items if o is t and k in ("x", "y")}
-            dx, dy = mv.get("x", 0.0), mv.get("y", 0.0)
-            if abs(dx) + abs(dy) > 1.0:
-                self._sm = (t.sx, t.sy, abs(dx) >= abs(dy), math.hypot(dx, dy))
+        self._fx = None
+        if (self.smear or self.arc or self.lean) and isinstance(t, Node):
+            fx = [_arc(t, items, self.arc) if self.arc else None, _smear(self, t, items) if self.smear else None,
+                  _lean(self, t, items) if self.lean else None]
+            self._fx = [f for f in fx if f is not None] or None
 
     def update(self, a):
         for o, k, s, e, kind in self.items:
             setattr(o, k, _lerp(kind, s, e, a))
-        if self._sm is not None:
-            sx, sy, horiz, dist = self._sm
-            u, h = self._u, 0.01
-            v = (self._ef(min(1.0, u + h)) - self._ef(max(0.0, u - h))) / (min(1.0, u + h) - max(0.0, u - h))
-            speed = dist * abs(v) / max(self.dur, 1e-6)                    # px per second
-            k = 0.0 if u >= 1.0 else self.smear * min(1.0, speed / 2400.0)
-            n = self.target
-            if horiz:
-                n.sx, n.sy = sx * (1 + k), sy / math.sqrt(1 + k)
-            else:
-                n.sx, n.sy = sx / math.sqrt(1 + k), sy * (1 + k)
+        if self._fx is not None:
+            for f in self._fx:
+                f(a)
+
+
+def _vel(anim):
+    """Eased speed (d progress / d raw time) at the animation's current instant."""
+    u, h = anim._u, 0.01
+    lo, hi = max(0.0, u - h), min(1.0, u + h)
+    return (anim._ef(hi) - anim._ef(lo)) / (hi - lo)
+
+
+def _move(n, items):
+    """(x0, y0, x1, y1) of a tween's own move, or None when it does not move."""
+    mv = {k: (s, e) for o, k, s, e, _ in items if o is n and k in ("x", "y")}
+    (x0, x1), (y0, y1) = mv.get("x", (n.x, n.x)), mv.get("y", (n.y, n.y))
+    return (x0, y0, x1, y1) if abs(x1 - x0) + abs(y1 - y0) > 1.0 else None
+
+
+def _smear(anim, n, items):
+    m = _move(n, items)
+    if m is None or {"scale", "sx", "sy"} & set(anim.props):
+        return None
+    sx, sy, dx, dy = n.sx, n.sy, m[2] - m[0], m[3] - m[1]
+    horiz, dist = abs(dx) >= abs(dy), math.hypot(dx, dy)
+
+    def f(a):
+        speed = dist * abs(_vel(anim)) / max(anim.dur, 1e-6)                # px per second
+        k = 0.0 if anim._u >= 1.0 else anim.smear * min(1.0, speed / 2400.0)
+        if horiz:
+            n.sx, n.sy = sx * (1 + k), sy / math.sqrt(1 + k)
+        else:
+            n.sx, n.sy = sx / math.sqrt(1 + k), sy * (1 + k)
+    return f
+
+
+def _arc(n, items, arc):
+    """Replace the straight move by a circular arc with sagitta arc * distance (overshoot keeps to the circle)."""
+    m = _move(n, items)
+    if m is None:
+        return None
+    x0, y0, x1, y1 = m
+    c = math.hypot(x1 - x0, y1 - y0)
+    ex, ey = (x1 - x0) / c, (y1 - y0) / c
+    nx, ny = -ey, ex
+    if ny < 0 or (ny == 0 and nx > 0):
+        nx, ny = -nx, -ny
+    if arc < 0:
+        nx, ny, arc = -nx, -ny, -arc
+    h = min(arc, 2.0) * c
+    r, th = (c * c / 4 + h * h) / (2 * h), 2 * math.atan(2 * h / c)
+    mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+
+    def f(a):
+        if a == 1.0:
+            n.x, n.y = x1, y1
+            return
+        p = th * (2 * a - 1)
+        u, v = r * math.sin(p), h - r + r * math.cos(p)
+        n.x, n.y = mx + u * ex + v * nx, my + u * ey + v * ny
+    return f
+
+
+def _lean(anim, n, items):
+    m = _move(n, items)
+    if m is None or abs(m[2] - m[0]) < 1.0:
+        return None
+    dx = m[2] - m[0]
+    ef = anim._ef
+    peak = max(abs(ef(min(1.0, (i + 1) / 40)) - ef(i / 40)) * 40 for i in range(40)) or 1.0
+    k = -math.copysign(anim.lean, dx) * min(1.0, abs(dx) / 240.0) / peak
+    spin = any(o is n and key == "rotation" for o, key, *_ in items)
+    r0 = n.rotation
+
+    def f(a):
+        off = 0.0 if anim._u >= 1.0 else k * _vel(anim)
+        n.rotation = (n.rotation if spin else r0) + off
+    return f
 
 
 def _geom_props(n):
@@ -302,12 +431,16 @@ def snapshot(nodes):
 
 
 class MethodAnim(Anim):
-    """node.animate(dur).move_to(...).set(fill=...)  — tweens from the current state to the state after the calls."""
+    """node.animate(dur).move_to(...).set(fill=...)  — tweens from the current state to the state after the calls.
 
-    def __init__(self, node, dur=0.6, ease=None, delay=0.0):
+    arc=0.25 carries the node's own move along an arc (as in node.to(arc=)).
+    """
+
+    def __init__(self, node, dur=0.6, ease=None, delay=0.0, arc=0.0):
         super().__init__(dur, ease, delay)
         self._node = node
         self._calls = []
+        self._arcv = float(arc or 0.0)
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -335,6 +468,10 @@ class MethodAnim(Anim):
                 if not _same(s, e):
                     setattr(n, k, s)
                     self.items.append((n, k, s, e, _kind(k, s, e)))
+        f = _arc(self._node, self.items, self._arcv) if self._arcv else None
+        if f is not None:
+            plain = self.update
+            self.__dict__["update"] = lambda a: (plain(a), f(a))
 
     def update(self, a):
         for o, k, s, e, kind in self.items:

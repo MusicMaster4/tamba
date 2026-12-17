@@ -28,7 +28,8 @@ python -m tamba render mix.py            # -> out/mix.mp4
 python -m tamba render file.py --join    # several stories in one file -> one video
 ```
 
-`PieStory` · `BarStory` (incl. bar races) · `LineStory` · `PlotStory` · `TimelineStory` · `NumberStory` · `QuoteStory`.
+`PieStory` · `BarStory` (incl. bar races) · `LineStory` · `AreaStory` · `ScatterStory` · `SlopeStory` · `WaffleStory` ·
+`HistogramStory` · `SankeyStory` · `BumpStory` · `PlotStory` · `TimelineStory` · `NumberStory` · `QuoteStory`.
 [`examples/stories.py`](examples/stories.py) is a 68-second, six-chapter explainer in 60 lines:
 
 ![](docs/preview/stories.webp)
@@ -58,6 +59,14 @@ Every clip below is ~40 lines in [`examples/`](examples). Full-quality 1080p60 f
 | ![](docs/preview/06_neural_network.webp)<br>**Neural network** — one forward pass, pulse by pulse · [source](examples/06_neural_network.py) | ![](docs/preview/08_fourier.webp)<br>**Fourier series** — rotating circles add up to a square wave · [source](examples/08_fourier.py) |
 | ![](docs/preview/07_kinetic_type.webp)<br>**Kinetic type** — per-glyph text presets, mixed typefaces · [source](examples/07_kinetic_type.py) | ![](docs/preview/10_solar_system.webp)<br>**Solar system** — true relative orbital periods, camera pull-back · [source](examples/10_solar_system.py) |
 
+### New in 0.3: craft, and a critic
+
+| | |
+|---|---|
+| ![](docs/preview/16_sketch.webp)<br>**Hand-drawn** — `sketch(node)` gives any diagram the line of a confident pen: bowed strokes, line boil, pen hatching, hand-drawn circles, arrows and underlines · [source](examples/16_sketch.py) | ![](docs/preview/17_motion_craft.webp)<br>**Motion craft** — arcs, lean, landings with weight and squash, pop accents, passages "on twos" · [source](examples/17_motion_craft.py) |
+| ![](docs/preview/18_transitions.webp)<br>**Transitions and depth** — iris, clock, colour panels and split; a shared element carried across a cut; parallax layers · [source](examples/18_transitions.py) | ![](docs/preview/19_type_craft.webp)<br>**Type craft** — a typed line, tracking that opens like a film title, words swapped in place, an odometer, real quotes · [source](examples/19_type_craft.py) |
+| ![](docs/preview/20_flows.webp)<br>**Flows and ranks** — `Sankey` and `BumpChart` lay themselves out and come with ready-made stories · [source](examples/20_flows.py) | ![](docs/preview/lint_demo.webp)<br>**The critic** — the same 9 seconds twice: every mistake the lint finds drawn on the frame (`--guides`), then the fixed version · [source](examples/lint_demo.py) |
+
 [`examples/gallery.py`](examples/gallery.py) exercises the remaining components (line chart, table, stats, code, diagrams, morphing).
 
 ## Install
@@ -80,12 +89,14 @@ idea, not on plumbing:
 | Instead of… | tamba gives you |
 |---|---|
 | writing layout and timing code | stories: data + narration lines, 5–10 lines per chapter |
-| rendering and viewing frames to find layout bugs | every `render` ends with a text report of off-frame / overlapping text and timing overruns |
-| guessing what happens when | `python -m tamba check file.py --timeline` — the whole video as a few lines of text |
+| rendering and viewing frames to find layout bugs | every `render` ends with a text report: text or graphics cut by the frame, overlaps, a line through a label, unreadable contrast, text gone before it can be read |
+| wondering whether it *looks* amateur | `check` also gives advice a critic would: dead air, things that pop in, linear moves, every entrance the same, header blocks, heavy glow, too many words |
+| guessing what happens when | `python -m tamba check file.py --timeline` — the whole video, and its rhythm, as a few lines of text |
+| hunting for the frame with the problem | `python -m tamba sheet file.py --issues` — one image of exactly the moments with findings, each boxed and numbered |
 | viewing many frames | `python -m tamba sheet file.py -n 6` — one contact-sheet image |
 | reading source to find an API | `python -m tamba api PieChart` — signature, docstring, methods |
-| writing boilerplate | `python -m tamba new name --template story` — eleven runnable starting points |
-| hand-tuning motion | `node.enter("rise")`, `text.enter("mask")`, `chart.enter()`, `pie.highlight("A")`, `morph(a, b)` |
+| writing boilerplate | `python -m tamba new name --template story` — fifteen runnable starting points |
+| hand-tuning motion | `node.enter("rise")`, `text.enter("mask")`, `chart.enter()`, `pie.highlight("A")`, `morph(a, b)`, `node.to(x=.., arc=0.25)`, `enter("land")` |
 | inventing a colour scheme | `palette = "ember"` — every chart, gradient and accent follows |
 | debugging the environment | `python -m tamba doctor`; errors list the valid options |
 
@@ -93,8 +104,13 @@ idea, not on plumbing:
 
 - **Shapes** — circle, rect, line, arrow, arc, sector, polygon, star, curve, SVG path, brace, 2,000+ line icons, images; fills, strokes, gradients, dashes, glow, draw-on.
 - **Text** — HarfBuzz-shaped and kerned; every glyph is a vector shape, so text animates per character, word or line. Inline markup, counters, math (`Math(r"\int_0^1 x^2\,dx")`, no LaTeX install), syntax-highlighted code.
-- **Motion** — 30+ entrance / exit presets, tweens on any property, staggering (in order, from the centre, random), morphing between arbitrary shapes, glyph-matching rewrites between formulas, pen heads on lines being drawn, fading trails, per-frame updaters, a 2D camera.
-- **Charts** — bars (with re-ranking), ring / pie with highlights, lines, timelines, tables, axes with plots, areas, tangents and Riemann sums.
+- **Text craft** — curly quotes and real dashes set automatically, tabular figures that never jitter, tweenable tracking, `Roll` odometers, in-place word `swap`s and a human-rhythm `typewrite`.
+- **Motion** — 30+ entrance / exit presets, tweens on any property, staggering (in order, from the centre, random), morphing between arbitrary shapes, glyph-matching rewrites between formulas, pen heads on lines being drawn, fading trails, per-frame updaters, a 2D camera with parallax depth.
+- **Motion craft** — the animation principles, one keyword each: moves along arcs, lean, weighted landings with squash, hand-drawn pop accents, stepped "on twos" timing.
+- **Transitions** — push, slide, wipe, zoom, fade, iris, clock sweep, colour panels, split; `keep=` carries a shared element across the cut.
+- **Hand-drawn** — `sketch(node)` redraws any diagram or chart as if by a confident pen (with line boil), plus pen hatching and hand-made circles, arrows, underlines and ticks.
+- **Charts** — bars (with re-ranking), ring / pie with highlights, lines, areas, scatter, slope, waffle, histogram, Sankey flows, bump (rank) charts, timelines, tables, axes with plots, tangents and Riemann sums.
+- **A critic** — 20+ checks that read a scene without drawing a pixel: layout, legibility, motion and pacing, house style. `--strict` for CI, `--guides` to see the findings on the frame.
 - **Generative** — `Surface` (animated 3D wireframes) and `Points` (tens of thousands of dots or one long 3D curve per frame, drawn by an instanced shader).
 - **Palettes** — six curated colour ramps; one line switches the whole video.
 - **Fonts** — Inter by default; serif, mono and display faces bundled. `python -m tamba font add "Fraunces"` pulls any Google Font, and any `.ttf` in `./fonts` works by family name.
@@ -113,12 +129,14 @@ about a second. On a machine with no GPU the same draft takes around 5 seconds.
 
 ```
 python -m tamba render FILE [Scene]  -q draft|low|hd|2k|4k  --fps N  -o out.mp4  --join  --cpu  --workers N
-python -m tamba check  FILE [--timeline]    layout / timing lint as text
-python -m tamba sheet  FILE -n 8            contact sheet (one image)
+python -m tamba check  FILE [--timeline] [--strict] [--json] [--only/--skip NAME,..] [--pixels]
+                                            the critic, as text; --strict exits 1 on any "!" problem
+python -m tamba sheet  FILE -n 8            contact sheet (one image);  --issues: the frames with findings, boxed
+python -m tamba render|frame|sheet FILE --guides    overlay: title-safe lines + a box on every finding
 python -m tamba frame  FILE -t 4.2          one PNG
 python -m tamba new    NAME --template T    scaffold
 python -m tamba api    [Name]               reference
-python -m tamba list   presets|eases|colors|palettes|fonts|icons|templates
+python -m tamba list   presets|eases|colors|palettes|fonts|icons|templates|checks
 python -m tamba font   add "Family Name"    fetch a Google Font into ./fonts
 python -m tamba doctor                      environment report
 ```

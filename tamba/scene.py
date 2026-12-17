@@ -130,6 +130,32 @@ def _damp(cur, target, vel, lag, dt):
     return target + (ch + tmp) * k, (vel - w * tmp) * k
 
 
+def _depth_of(n):
+    """Parallax depth of a node (set on its top-level ancestor), or None for points / plain nodes."""
+    if not isinstance(n, Node):
+        return None
+    while n.parent is not None and not n.parent.__dict__.get("_is_root"):
+        n = n.parent
+    return n.__dict__.get("depth")
+
+
+def _depth_view(view, d):
+    """A camera view as seen from a parallax layer: travel x depth, zoom ** depth, roll up to the full roll."""
+    if d is None or d == 1:
+        return view
+    x, y, z, r = view
+    return (x * d, y * d, z ** d if z > 0 else z, r * min(1.0, max(0.0, d)))
+
+
+def _cam_matrix(view):
+    """Scene (y up) -> frame-centred canvas coordinates (y down) through a camera view."""
+    x, y, z, r = view
+    m = skia.Matrix.Scale(z, z)
+    m.preRotate(r)
+    m.preTranslate(-x, y)
+    return m
+
+
 class _Follow(Anim):
     def __init__(self, cam, node, lag, offset, zoom, dur, ease, delay):
         super().__init__(dur, ease, delay)
@@ -191,6 +217,9 @@ class Camera:
     Life:  .follow(node, lag=0.35, zoom=)  keeps a moving node in view with a smooth spring;  .unfollow()
            .shake(14)  a short decaying jolt (impacts, beats);  .drift(1)  a slow hand-held float, off with drift(0)
     Nodes with fixed=True (captions, HUD) ignore the camera entirely.
+    Depth (parallax): node.depth = 0.5 on a top-level node makes camera moves reach it in proportion: pans move it
+    by depth x the camera's travel, zoom scales it by zoom ** depth. 0 = glued to the screen (like fixed),
+    1 = normal (the default), 0.3 = far background, 1.6 = foreground that sweeps past faster. focus(node) allows for it.
     """
 
     def __init__(self):
@@ -210,6 +239,9 @@ class Camera:
     def focus(self, target, zoom=None, dur=1.2, ease=None, delay=0.0):
         """Pan (and optionally zoom) to centre a node or point."""
         p = pt(target)
+        d = _depth_of(target)
+        if d is not None and abs(d) > 1e-3:
+            p = p / d       # a parallax layer sits at depth x the camera position
         props = {"x": float(p[0]), "y": float(p[1])}
         if zoom is not None:
             props["zoom"] = zoom
@@ -283,6 +315,12 @@ class Camera:
         dx, dy, dr, dz = self._dv
         return (self.x + sx + dx, self.y + sy + dy, self.zoom * (1.0 + dz), self.rotation + sr + dr)
 
+    def _view_for(self, depth=None, view=None):
+        """Effective (x, y, zoom, rotation) seen by a top-level node of this depth (None / 1 = the plain view).
+
+        Scene point p lands on screen (frame-centred, y up) at zoom * rotate(-rotation) (p - (x, y))."""
+        return _depth_view(self._view() if view is None else view, depth)
+
     def _state(self):
         return self._view()
 
@@ -293,9 +331,12 @@ class Camera:
 
 
 # ------------------------------------------------------------------ beat transitions
-_TX_DUR = {"push": 0.9, "wipe": 0.9, "zoom": 0.8, "fade": 0.8, "slide": 0.9}
+_TX_DUR = {"push": 0.9, "wipe": 0.9, "zoom": 0.8, "fade": 0.8, "slide": 0.9, "iris": 1.0, "clock": 1.1,
+           "panels": 1.25, "split": 1.0}
 _TX_EASE = {"push": "in_out_quart", "wipe": "in_out_quart", "zoom": "in_out_cubic", "fade": "in_out_sine",
-            "slide": "in_out_quart"}
+            "slide": "in_out_quart", "iris": "in_out_cubic", "clock": "in_out_cubic", "panels": "in_out_quart",
+            "split": "in_out_quart"}
+_TX_SHAPED = ("iris", "clock", "panels", "split")     # drawn through clip shapes by Scene._tx_draw
 
 
 def _sm(x):
@@ -303,36 +344,79 @@ def _sm(x):
     return x * x * (3 - 2 * x)
 
 
+def _rebase(n, v0, v1):
+    """Move / scale / turn a node so that it looks the same through camera view v1 as it did through v0."""
+    c = n.center
+    q = _cam_matrix(v0).mapXY(float(c[0]), -float(c[1]))
+    inv = skia.Matrix()
+    _cam_matrix(v1).invert(inv)
+    q = inv.mapXY(q.x(), q.y())
+    k = v0[2] / (v1[2] or 1.0)
+    if k != 1.0:
+        n.sx, n.sy = n.sx * k, n.sy * k
+    if v0[3] != v1[3]:
+        n.rotation = n.rotation - v0[3] + v1[3]
+    n.move_to(q.x(), -q.y())
+
+
 class _Transition(Anim):
-    def __init__(self, scene, kind, dur, ease, delay, direction, keep_camera, world, hud):
+    def __init__(self, scene, kind, dur, ease, delay, direction, keep_camera, world, hud, kept=(), origin=None,
+                 colors=None):
         super().__init__(dur, ease if ease is not None else _TX_EASE[kind], delay)
         self.scene, self.kind, self.keep = scene, kind, keep_camera
         d = np.asarray(direction, dtype=float)
         self.d = d / (np.hypot(*d) or 1.0)
-        self.world, self.hud = world, hud
+        self.world, self.hud, self.kept, self.origin, self.colors = world, hud, kept, origin, colors
         self._desc = f"transition({kind})"
 
     def begin(self):
         s = self.scene
         if s._tx is not None:
             s._tx.finish()
-        ow, oh = Group(), Group()
-        ow.__dict__["_is_root"] = oh.__dict__["_is_root"] = True
+        ow, oh, kw, kh = Group(), Group(), Group(), Group()
+        for g in (ow, oh, kw, kh):
+            g.__dict__["_is_root"] = True
         for n in self.world:
             if n.parent is s.root:
                 ow.add(n)
         for n in self.hud:
             if n.parent is s.hud:
                 oh.add(n)
-        self.old = (ow, oh, s.camera._view())
-        self.p = 0.0
+        view = s.camera._view()
+        self.old = (ow, oh, view)
+        self.p = self.u = 0.0
         s._tx = self
         if not self.keep:
             s.camera._snap_home()
+        new = s.camera._view()
+        for n in self.kept:     # shared elements: drawn above both beats, untouched, and exactly where they were
+            if n.parent is s.hud:
+                kh.add(n)
+            elif n.parent is s.root:
+                dp = n.__dict__.get("depth")
+                v0, v1 = _depth_view(view, dp), _depth_view(new, dp)
+                if v0 != v1:        # the camera snaps home: re-place it so it does not jump on screen
+                    _rebase(n, v0, v1)
+                kw.add(n)
+        self.kg = (kw, kh)
+        o = self.origin
+        if o is None:
+            self.o = (0.0, 0.0)
+        else:
+            top = o
+            while isinstance(top, Node) and top.parent is not None:
+                top = top.parent
+            v = (0.0, 0.0, 1.0, 0.0) if top is s.hud or top is oh or top is kh else view if (
+                top is ow or not isinstance(o, Node)) else new
+            q = _cam_matrix(_depth_view(v, _depth_of(o))).mapXY(*(float(c) for c in pt(o) * (1, -1)))
+            self.o = (q.x(), q.y())
+        ox, oy = self.o
+        self.R = max(np.hypot(frame.w / 2 + abs(ox), frame.h / 2 + abs(oy)), 1.0) + 4.0
         s._touched = True
 
     def update(self, a):
         self.p = a
+        self.u = self._u
 
     def finish(self):
         s = self.scene
@@ -341,12 +425,48 @@ class _Transition(Anim):
             for g in self.old[:2]:
                 for n in list(g.children):
                     n.remove_self()
+            for g, home in zip(self.kg, (s.root, s.hud)):
+                home.add(*list(g.children))
             s._touched = True
 
+    def _s0(self):
+        """Where the origin sits along the direction (scene units from the frame centre)."""
+        return self.o[0] * self.d[0] - self.o[1] * self.d[1]
+
+    def bands(self):
+        """Colour panels: [(trail, lead, colour)] along the direction (frame-centred, scene units), first one first."""
+        cols = self.colors or [C.NAMES["accent2"], C.NAMES["accent"], C.palette()[0]]
+        n, d = len(cols), self.d
+        span = abs(d[0]) * frame.w + abs(d[1]) * frame.h
+        g = 0.075 if n > 1 else 0.0
+        out = []
+        for k, c in enumerate(cols):
+            # thin leading bars, the last one wide: it carries the reveal and never uncovers the old beat
+            w = span * (0.4 if k == n - 1 else 0.1 + 0.04 * k)
+            q = min(1.0, max(0.0, (self.u - k * g) / (1.0 - (n - 1) * g)))
+            tr = -span / 2 - w + (span + w) * self._ef(q)
+            out.append((tr, tr + w, c))
+        return out
+
     def xf(self):
-        """((dx, dy, scale, alpha), (dx, dy, scale, alpha), wipe edge or None) for the old and new layers."""
+        """((dx, dy, scale, alpha), (dx, dy, scale, alpha), edge) for the old and new layers. edge = the wipe's
+        position (scene units) or, for iris / clock / panels, a tuple of moving edge positions (motion probe)."""
         p, k, d = self.p, self.kind, self.d
         span = abs(d[0]) * frame.w + abs(d[1]) * frame.h
+        if k in _TX_SHAPED:
+            still = (0.0, 0.0, 1.0, 1.0)
+            if k == "iris":
+                sc = 1.0 + 0.06 * (1.0 - p)        # the new beat settles as it opens (scaled about the origin)
+                ox, oy = self.o
+                return still, (ox * (1 - sc), -oy * (1 - sc), sc, 1.0), (self.R * p,)
+            if k == "clock":
+                return still, still, (np.radians(360.0 * p) * 0.25 * float(np.hypot(frame.w, frame.h)),)
+            if k == "split":
+                off = (span / 2 + abs(self._s0()) + 8.0) * p
+                return (d[0] * off, d[1] * off, 1.0, 1.0), (0.0, 0.0, 1.0 - 0.05 * (1.0 - p), 1.0), None
+            b = self.bands()
+            e = 70.0 * (1.0 - min(1.0, max(0.0, (b[-1][0] + span / 2) / span))) ** 2
+            return still, (-d[0] * e, -d[1] * e, 1.0, 1.0), tuple(v for t, l, c in b for v in (t, l))
         if k in ("push", "slide"):
             old = (d[0] * span * p, d[1] * span * p, 1.0, 1.0) if k == "push" else (
                 d[0] * span * 0.3 * p, d[1] * span * 0.3 * p, 1.0 - 0.06 * p, 1.0 - 0.6 * p)
@@ -357,6 +477,16 @@ class _Transition(Anim):
         if k == "wipe":
             return (0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0), (-0.5 + 1.0 * p) * (span + 240)
         return (0.0, 0.0, 1.0, 1.0 - _sm(p / 0.6)), (0.0, 0.0, 1.0, _sm((p - 0.4) / 0.6)), None
+
+
+def _band(d, lo, hi):
+    """Screen-space strip (canvas coords, y down) between lo and hi along the unit direction d, unbounded across."""
+    a, b = float(d[0]), float(d[1])
+    q, r = -b, a                # across the strip
+    pts = [(e * a + s * q, e * b + s * r) for e, s in ((lo, -1e4), (lo, 1e4), (hi, 1e4), (hi, -1e4))]
+    path = skia.Path()
+    path.addPoly([skia.Point(x, -y) for x, y in pts], True)
+    return path
 
 
 def _trail_reach(tr):
@@ -382,7 +512,8 @@ class Scene:
 
     Finish: motion_blur = 0.5 (shutter, fraction of a frame) is applied automatically to hd / 2k / 4k renders and
     only on frames where something moves; set motion_blur = 0 to turn it off or a value to force it.
-    Beats: self.play(self.transition("push"), next_thing.enter()) swaps everything on screen for what comes next.
+    Beats: self.play(self.transition("push"), next_thing.enter()) swaps everything on screen for what comes next
+    (push slide wipe zoom fade iris clock panels split; origin=, direction=, keep=[node] carries a shared element).
     """
     size = (1920, 1080)     # canvas units (use (1080, 1920) for vertical video)
     fps = 60
@@ -461,7 +592,8 @@ class Scene:
     def _in_scene(self, n):
         while n.parent is not None:
             n = n.parent
-        return n is self.root or n is self.hud, n
+        tx = self._tx
+        return n is self.root or n is self.hud or (tx is not None and any(n is g for g in getattr(tx, "kg", ()))), n
 
     # ------------------------------------------------------------ time
     def play(self, *anims, dur=None, ease=None, lag=None):
@@ -530,7 +662,7 @@ class Scene:
     def _live(self):
         if self.camera._active():
             return True
-        for g in (self.root, self.hud):
+        for g in self._tops():
             for n in g.walk():
                 if n._updaters or n._live:
                     return True
@@ -540,7 +672,7 @@ class Scene:
         tx = self._tx
         if tx is None or not hasattr(tx, "old"):
             return (self.root, self.hud)
-        return (self.root, self.hud, tx.old[0], tx.old[1])
+        return (self.root, self.hud, tx.old[0], tx.old[1]) + tx.kg
 
     def _run_updaters(self, t, dt, sub):
         """always() functions. While motion blur samples between two frames (sub=True), fn(node, t) and
@@ -685,6 +817,9 @@ class Scene:
         """Largest on-screen displacement (scene units at zoom 1) since the previous frame: camera, transitions,
         node transforms and 3D yaw / pitch. Only walks the parts of the tree that changed."""
         cam = self.camera._view()
+        dm = max((c.__dict__.get("depth") or 0.0 for c in self.root.children), default=1.0)
+        if dm > 1.0:        # a foreground parallax layer travels further than the camera itself
+            cam = _depth_view(cam, dm)
         m = 0.0
         diag = 0.5 * float(np.hypot(frame.w, frame.h))
         if self._pcam is not None:
@@ -698,14 +833,14 @@ class Scene:
             if self._ptx is not None:
                 for (a, b) in zip(cur[:2], self._ptx[:2]):
                     m = max(m, np.hypot(a[0] - b[0], a[1] - b[1]) + abs(a[2] - b[2]) * diag)
-                if cur[2] is not None and self._ptx[2] is not None:
-                    m = max(m, abs(cur[2] - self._ptx[2]))
+                if cur[2] is not None and self._ptx[2] is not None and np.shape(cur[2]) == np.shape(self._ptx[2]):
+                    m = max(m, float(np.max(np.abs(np.subtract(cur[2], self._ptx[2])))))
             self._ptx = cur
         else:
             self._ptx = None
         pe, store = self._pe, self._mstore
         z = cam[2]
-        for top, s0 in zip(self._tops(), (z, 1.0, z, 1.0)):
+        for top, s0 in zip(self._tops(), (z, 1.0, z, 1.0, z, 1.0)):
             stack = [(c, s0, None, None) for c in top.children]
             while stack:
                 n, s, key, owner = stack.pop()
@@ -783,23 +918,44 @@ class Scene:
         return self
 
     # ------------------------------------------------------------ beats
-    def transition(self, kind="push", dur=None, direction=LEFT, ease=None, keep_camera=False, delay=0.0):
-        """Animation: swap everything on screen for the next beat (push | slide | wipe | zoom | fade).
+    def transition(self, kind="push", dur=None, direction=None, ease=None, keep_camera=False, delay=0.0, keep=(),
+                   origin=None, colors=None):
+        """Animation: swap the screen for the next beat (push slide wipe zoom fade iris clock panels split).
 
         What is on screen now leaves (and is removed); whatever you enter or add in the same play() arrives with it.
 
-        kinds: push  (old slides out, new slides in: a camera whip, sharpest with motion blur)
-               slide (new slides over the old, which falls back and dims)   wipe (soft edge sweeps across)
-               zoom  (fly through the old into the new)                     fade (cross-dissolve)
-        direction = where the old content goes (LEFT, RIGHT, UP, DOWN). The camera is reset for the new beat
-        unless keep_camera=True. The caption fades out; captions never travel with the content.
+        kinds: push   (old slides out, new slides in: a camera whip, sharpest with motion blur)
+               slide  (new slides over the old, which falls back and dims)   wipe (soft edge sweeps across)
+               zoom   (fly through the old into the new)                     fade (cross-dissolve)
+               iris   (the new beat opens through a growing circle at origin=)
+               clock  (a radial sweep around origin=, starting from direction=; default UP = 12 o'clock)
+               panels (flat palette bars sweep across one after another; the new beat is revealed behind the last;
+                       colors=[..] sets the bars, 1-4)
+               split  (the old beat parts along a line through origin= and its halves slide away)
+        direction = where the old content goes (LEFT default, RIGHT, UP, DOWN, or any vector).
+        origin = a point (scene units) or a node: centre of iris / clock, the line of split (default: frame centre).
+        keep = [node, ..]: shared elements (a logo, the number being discussed) that stay exactly where they are,
+        drawn above both beats, and remain in the scene afterwards. The camera is reset for the new beat unless
+        keep_camera=True. The caption fades out; captions never travel with the content.
             self.play(self.transition("push"), chart.enter())
+            self.play(self.transition("iris", origin=dot, keep=[total]), chart.enter())
         """
         if kind not in _TX_DUR:
             raise ValueError(f"transition kind {kind!r}: use {', '.join(_TX_DUR)}")
-        world = [n for n in self.root.children if n.visible]
-        hud = [n for n in self.hud.children if n.visible and n is not self._cap]
-        an = [_Transition(self, kind, dur or _TX_DUR[kind], ease, delay, direction, keep_camera, world, hud)]
+        from .node import _flat as nflat
+        kept = nflat(keep) if keep else []
+        for n in kept:
+            if n.parent is not self.root and n.parent is not self.hud:
+                raise ValueError(f"transition(keep=...): {n!r} is not on screen at the top level; keep the group "
+                                 "it belongs to, or add / enter it on its own first")
+        world = [n for n in self.root.children if n.visible and not any(n is k for k in kept)]
+        hud = [n for n in self.hud.children if n.visible and n is not self._cap and not any(n is k for k in kept)]
+        if direction is None:
+            direction = (0, 1) if kind == "clock" else LEFT
+        if colors is not None and not 1 <= len(colors) <= 4:
+            raise ValueError("transition(colors=...): give 1 to 4 colours for the panels")
+        an = [_Transition(self, kind, dur or _TX_DUR[kind], ease, delay, direction, keep_camera, world, hud, kept,
+                          origin, list(colors) if colors is not None else None)]
         if self._cap is not None:
             an.append(Out(self._cap, dur=0.3, ease="in_cubic", opacity=0.0, dy=7.0, blur=3.0, delay=delay))
             self._cap = None
@@ -833,11 +989,54 @@ class Scene:
         return Par(*[n.to(opacity=1.0, dur=dur) for n in nflat(nodes)])
 
     # ------------------------------------------------------------ drawing
-    def _layer(self, canvas, rc, root, hud, view, xf=None, edge=None, old=False):
-        """Draw one world (+ its HUD) through a camera view, optionally moved / scaled / faded / wiped."""
+    def _world(self, canvas, root, a, rc, view):
+        """Draw a world group through the camera; top-level nodes with a depth get their own parallax view."""
+        kids = root.children
+        if not any("depth" in c.__dict__ for c in kids):
+            canvas.save()
+            x, y, zoom, rot = view
+            if zoom != 1.0:
+                canvas.scale(zoom, zoom)
+            if rot:
+                canvas.rotate(rot)
+            canvas.translate(-x, y)
+            root._render(canvas, a, rc)
+            canvas.restore()
+            return
+        a *= root.opacity
+        if not root.visible or a <= 0.003:
+            return
+        if any(c.z for c in kids):
+            kids = sorted(kids, key=lambda c: c.z)
+        rm = root._matrix()
+        for c in kids:
+            canvas.save()
+            canvas.concat(_cam_matrix(_depth_view(view, c.__dict__.get("depth"))))
+            canvas.concat(rm)
+            c._render(canvas, a, rc)
+            canvas.restore()
+
+    def _bgfill(self, canvas, path):
+        """Paint the background inside a screen-space shape: a revealed beat hides what lies under it."""
+        W, H = frame.w, frame.h
+        p = skia.Paint(AntiAlias=True)
+        bg = self.bg
+        if isinstance(bg, C.Gradient):
+            p.setShader(bg.shader(skia.Rect.MakeLTRB(-W / 2, -H / 2, W / 2, H / 2)))
+            p.setDither(True)
+        else:
+            p.setColor4f(C.sk(bg))
+        canvas.drawPath(path, p)
+
+    def _layer(self, canvas, rc, root, hud, view, xf=None, edge=None, old=False, clip=None):
+        """Draw one world (+ its HUD) through a camera view, optionally moved / scaled / faded / wiped, or only
+        inside a screen-space clip path (on an opaque background, so it hides the layer beneath)."""
         a = 1.0
         n0 = canvas.save()
         W, H = frame.w, frame.h
+        if clip is not None:
+            canvas.clipPath(clip, skia.ClipOp.kIntersect, True)
+            self._bgfill(canvas, clip)
         if edge is not None:
             canvas.saveLayer(skia.Rect.MakeLTRB(-W / 2, -H / 2, W / 2, H / 2), None)
         lvl = canvas.save()
@@ -849,15 +1048,7 @@ class Scene:
             canvas.translate(dx, -dy)
             if sc != 1.0:
                 canvas.scale(sc, sc)
-        canvas.save()
-        x, y, zoom, rot = view
-        if zoom != 1.0:
-            canvas.scale(zoom, zoom)
-        if rot:
-            canvas.rotate(rot)
-        canvas.translate(-x, y)
-        root._render(canvas, a, rc)
-        canvas.restore()
+        self._world(canvas, root, a, rc, view)
         kids = hud.children
         if any(c.z for c in kids):
             kids = sorted(kids, key=lambda c: c.z)
@@ -875,6 +1066,65 @@ class Scene:
             canvas.restoreToCount(lvl)      # back to the layer, without this layer's move / scale
             canvas.drawRect(skia.Rect.MakeLTRB(-W / 2, -H / 2, W / 2, H / 2), m)
         canvas.restoreToCount(n0)
+
+    def _edge_paint(self, tx, travel):
+        """On a flat background a cut between two beats is invisible: a hairline in the accent rides the moving
+        edge. travel = the edge's full move (scene units). The line thins out while the edge is fast (units per
+        frame), so motion-blur sub-frames never show it as a stack of separate rings; it reads where the edge slows."""
+        u, h = tx.u, 0.01
+        v = travel * (tx._ef(min(1.0, u + h)) - tx._ef(max(0.0, u - h))) / (2 * h) / (tx.dur * self.fps)
+        line = skia.Paint(AntiAlias=True, Style=skia.Paint.kStroke_Style, StrokeWidth=2.0)
+        line.setColor4f(C.sk(C.ACCENT, 0.85 * (1.0 - tx.p) ** 0.7 * min(1.0, 8.0 / max(abs(v), 1e-6))))
+        return line
+
+    def _tx_draw(self, canvas, rc, tx, xo, xn, view):
+        """The shaped transitions: the new beat (or the old beat's halves) inside screen-space shapes."""
+        ow, oh, ov = tx.old
+        k, d, p = tx.kind, tx.d, tx.p
+        ox, oy = tx.o
+        if k == "split":
+            self._layer(canvas, rc, self.root, self.hud, view, xn)
+            off, s0 = float(np.hypot(xo[0], xo[1])), tx._s0()
+            for sg in (1.0, -1.0):      # the halves overlap by a hair so no seam shows before they part
+                band = _band(d, s0 + off - 0.5, 1e4) if sg > 0 else _band(d, -1e4, s0 - off + 0.5)
+                self._layer(canvas, rc, ow, oh, ov, (xo[0] * sg, xo[1] * sg, 1.0, 1.0), clip=band)
+            if off > 0.5:
+                line = self._edge_paint(tx, off / max(p, 1e-6))
+                a, b = float(d[0]), float(d[1])
+                for e in (s0 + off, s0 - off):
+                    canvas.drawLine(e * a + 4e3 * b, -(e * b - 4e3 * a), e * a - 4e3 * b, -(e * b + 4e3 * a), line)
+            return
+        self._layer(canvas, rc, ow, oh, ov, xo, old=True)
+        if k == "panels":
+            b = tx.bands()
+            tl = b[-1][0]
+            self._layer(canvas, rc, self.root, self.hud, view, xn, clip=_band(d, -1e4, tl))
+            paint = skia.Paint(AntiAlias=True)
+            for t, l, c in b:
+                if l > max(t, tl) + 0.01:
+                    paint.setColor4f(C.sk(c))
+                    canvas.drawPath(_band(d, max(t, tl), l), paint)
+            return
+        if p <= 1e-4:
+            return
+        path, R = skia.Path(), tx.R
+        line = self._edge_paint(tx, R if k == "iris" else 6.2832 * R)
+        if k == "iris":
+            path.addCircle(ox, oy, R * p)
+            self._layer(canvas, rc, self.root, self.hud, view, xn, clip=path)
+            canvas.drawCircle(ox, oy, R * p, line)
+            return
+        sweep = 360.0 * p
+        a0 = float(np.degrees(np.arctan2(-d[1], d[0])))
+        if sweep >= 359.95:
+            path.addRect(skia.Rect.MakeLTRB(-frame.w / 2, -frame.h / 2, frame.w / 2, frame.h / 2))
+        else:
+            path.moveTo(ox, oy)
+            path.arcTo(skia.Rect.MakeLTRB(ox - R, oy - R, ox + R, oy + R), a0, sweep, False)
+            path.close()
+        self._layer(canvas, rc, self.root, self.hud, view, xn, clip=path)
+        e = np.radians(a0 + sweep)
+        canvas.drawLine(ox, oy, ox + R * float(np.cos(e)), oy + R * float(np.sin(e)), line)
 
     def _draw(self, canvas, rc: RC):
         W, H = frame.w, frame.h
@@ -906,8 +1156,15 @@ class Scene:
         else:
             xo, xn, edge = tx.xf()
             ow, oh, ov = tx.old
-            self._layer(canvas, rc, ow, oh, ov, xo, edge, old=True)
-            self._layer(canvas, rc, self.root, self.hud, self.camera._view(), xn, edge)
+            view = self.camera._view()
+            if tx.kind in _TX_SHAPED:
+                self._tx_draw(canvas, rc, tx, xo, xn, view)
+            else:
+                self._layer(canvas, rc, ow, oh, ov, xo, edge, old=True)
+                self._layer(canvas, rc, self.root, self.hud, view, xn, edge)
+            kw, kh = tx.kg
+            if kw.children or kh.children:      # shared elements: untouched, above both beats
+                self._layer(canvas, rc, kw, kh, view)
             for c in self.hud.children:          # captions do not travel with the content
                 if c.__dict__.get("_caption"):
                     c._render(canvas, 1.0, rc)

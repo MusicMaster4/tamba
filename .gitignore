@@ -7,3 +7,4 @@ fonts/
 build/
 dist/
 renders/
+!tamba/assets/fonts/

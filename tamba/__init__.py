@@ -45,4 +45,9 @@ import math
 import numpy as np
 
 PI = math.pi
-__version__ = "0.2.0"
+__version__ = "0.3.0"
+from .presets import Squash, Burst, burst
+from .stories import SankeyStory, BumpStory
+from .charts import Sankey, BumpChart
+from .typefx import Roll, swap, typewrite
+from .sketch import sketch, Hatch, Ink, scribble, squiggle, hand_arrow, cross_out, tick, check_mark

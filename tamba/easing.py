@@ -132,7 +132,20 @@ def spring_curve(bounce=0.2):
     return f
 
 
-spring = spring_curve(0.25)        # gentle settle, ~5% overshoot: the default "physical" ease
+def steps(n=6, ease=None):
+    """Held poses: progress jumps in n even steps (a hand-animated cadence). ease="steps(6)" or "steps(6,out_cubic)"
+    (the poses are sampled from that curve). For a fixed rate in time use anim.stepped(12) instead."""
+    n = max(1, int(n))
+    base = get(ease) if ease is not None else linear
+
+    def f(t):
+        if t >= 1: return 1.0
+        return base(math.floor(max(0.0, t) * n + 1e-9) / n)
+    f.steps = n
+    return f
+
+
+spring = spring_curve(0.25)      # gentle settle, ~5% overshoot: the default "physical" ease
 settle = spring_curve(0.0)         # critically damped: decisive, no overshoot
 standard = bezier(0.4, 0.0, 0.2, 1.0)      # fast-out, slow-in: the motion-design workhorse for moves
 emphasized = bezier(0.05, 0.7, 0.1, 1.0)   # strong decelerate: entrances that land with authority
@@ -150,7 +163,7 @@ snappy = out_expo
 soft = out_cubic
 
 EASES = {k: v for k, v in list(globals().items())
-         if callable(v) and not k.startswith("_") and k not in ("math", "bezier", "spring_curve", "get")}
+         if callable(v) and not k.startswith("_") and k not in ("math", "bezier", "spring_curve", "get", "steps")}
 
 
 _PARSED = {}
@@ -166,6 +179,14 @@ def get(e):
     if f is not None:
         return f
     s = str(e).replace(" ", "")
+    if s.startswith("steps(") and s.endswith(")"):
+        n, _, inner = s[6:-1].partition(",")
+        try:
+            f = steps(int(float(n)), inner or None)
+        except ValueError:
+            raise ValueError(f"Bad ease {e!r}: use steps(6) or steps(6,out_cubic)") from None
+        _PARSED[e] = f
+        return f
     for name, fn in (("spring(", spring_curve), ("bezier(", bezier)):
         if s.startswith(name) and s.endswith(")"):
             try:
@@ -175,4 +196,4 @@ def get(e):
             _PARSED[e] = f
             return f
     raise ValueError(f"Unknown ease {e!r}. Options: {', '.join(sorted(EASES))}, spring(bounce), "
-                     f"bezier(x1,y1,x2,y2)") from None
+                     f"bezier(x1,y1,x2,y2), steps(n)") from None

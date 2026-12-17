@@ -401,7 +401,8 @@ def _probe(path):
     return (int(m.group(1)), int(m.group(2)), float(m.group(3))) if m else (1920, 1080, 60.0)
 
 
-def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n, quiet, idle=None, shutter=0.0):
+def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n, quiet, idle=None, shutter=0.0,
+                     guides=False):
     """Split the frame range over worker processes (each simulates up to its slice, draws only that), then join."""
     import inspect
     try:
@@ -431,6 +432,8 @@ def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n
             cmd += ["--crf", str(crf)]
         if not gpu:
             cmd += ["--cpu"]
+        if guides:
+            cmd += ["--guides"]     # each worker lints the scene once for its own overlay
         procs.append(subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
     ok = True
     if idle is not None:
@@ -455,13 +458,18 @@ def _render_parallel(scene_cls, out, quality, fps, gpu, encoder, crf, workers, n
 
 
 def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto", crf=None, quiet=False,
-           workers=None, frames=None, idle=None, motion_blur=None):
+           workers=None, frames=None, idle=None, motion_blur=None, guides=None):
     """Render a Scene subclass to an mp4. Returns a dict of stats.
 
     workers: processes to split the work over (default: automatic, up to 4).  frames=(a, b) renders a slice.
     motion_blur: shutter as a fraction of a frame (0.5 = 180 degrees); None = Scene.motion_blur, else on (0.5) for
     hd / 2k / 4k and off for draft / low. Sub-frames are only spent where something moves on screen.
+    guides: a review.Guides (or True: lint the scene for one) drawn over every frame; None = a clean render.
     """
+    if guides is True:
+        from .check import run
+        from .review import Guides
+        guides = Guides(run(scene_cls))
     w, h, scale, fps_o = _dims(scene_cls, quality, fps)
     shutter = shutter_for(scene_cls, quality, motion_blur)
     base_cls = scene_cls
@@ -475,7 +483,8 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
         if workers > 1:
             if n_all is None:
                 n_all = int(round(duration_of(scene_cls) * scene_cls.fps))
-            dt = _render_parallel(base_cls, out, quality, fps, gpu, encoder, crf, workers, n_all, quiet, idle, shutter)
+            dt = _render_parallel(base_cls, out, quality, fps, gpu, encoder, crf, workers, n_all, quiet, idle, shutter,
+                                  guides is not None)
             idle = None if dt is not None else idle
             if dt is not None:
                 if not quiet:
@@ -509,6 +518,8 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
                 flush_pending()
             rc.t, rc.frame = t, i
             scene._draw(tgt.canvas, rc)
+            if guides is not None:
+                guides.draw(tgt.canvas, rc, scene)
             tgt.accumulate(k == 0)
             st["subs"] += 1
             if k == n - 1:
@@ -516,11 +527,13 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
                 st["pending"] = True
                 st["drawn"] += 1
             return
-        if dirty or (st["last"] is None and not st["pending"]):
+        if dirty or (st["last"] is None and not st["pending"]) or (guides is not None and guides.changed(t)):
             if st["pending"]:
                 flush_pending()
             rc.t, rc.frame = t, i
             scene._draw(tgt.canvas, rc)
+            if guides is not None:
+                guides.draw(tgt.canvas, rc, scene)
             tgt.submit()
             st["pending"] = True
             st["drawn"] += 1
@@ -553,22 +566,28 @@ def render(scene_cls, out=None, quality="hd", fps=None, gpu=True, encoder="auto"
     return info
 
 
-def _frames_at(scene_cls, times, scale, gpu=True):
-    """Render stills at the given times. Returns (list of skia.Image, total_duration or None)."""
+def _frames_at(scene_cls, times, scale, gpu=True, guides=None):
+    """Render stills at the given times (guides: a review.Guides drawn over them). Returns (skia.Images, scene)."""
     scene = scene_cls()
     w, h = int(round(scene.size[0] * scale)), int(round(scene.size[1] * scale))
     tgt = Target(w, h, gpu)
     rc = RC()
     rc.scale = scale
     rc.gl = tgt.gl
-    want = {max(0, int(round(t * scene.fps))): k for k, t in enumerate(times)}
+    want = {}
+    for k, t in enumerate(times):
+        want.setdefault(max(0, int(round(t * scene.fps))), []).append(k)
     out = [None] * len(times)
 
     def sink(i, t, dirty):
         if i in want:
             rc.t, rc.frame = t, i
             scene._draw(tgt.canvas, rc)
-            out[want[i]] = tgt.snapshot()
+            if guides is not None:
+                guides.draw(tgt.canvas, rc, scene)
+            img = tgt.snapshot()
+            for k in want[i]:
+                out[k] = img
 
     scene._run(sink, limit=max(want))
     return out, scene
@@ -580,9 +599,9 @@ def duration_of(scene_cls):
     return n / s.fps
 
 
-def still(scene_cls, t=0.0, out=None, scale=1.0, gpu=True):
-    """Render one frame at time t (seconds) to a PNG."""
-    imgs, scene = _frames_at(scene_cls, [t], scale, gpu)
+def still(scene_cls, t=0.0, out=None, scale=1.0, gpu=True, guides=None):
+    """Render one frame at time t (seconds) to a PNG. guides: a review.Guides to draw over it."""
+    imgs, scene = _frames_at(scene_cls, [t], scale, gpu, guides)
     if imgs[0] is None:
         raise ValueError(f"t={t}s is past the end of the scene")
     out = out or os.path.join("out", f"{scene_cls.__name__}_{t:g}s.png")
@@ -591,8 +610,9 @@ def still(scene_cls, t=0.0, out=None, scale=1.0, gpu=True):
     return out
 
 
-def sheet(scene_cls, n=8, cols=4, out=None, width=1920, times=None, gpu=True):
-    """Contact sheet: n frames spread over the whole video in ONE image (cheap way to review a video)."""
+def sheet(scene_cls, n=8, cols=4, out=None, width=1920, times=None, gpu=True, guides=None, tags=None):
+    """Contact sheet: n frames spread over the whole video in ONE image (cheap way to review a video).
+    guides: a review.Guides drawn over every frame; tags: one extra label per frame, after its time."""
     if times is None:
         dur = duration_of(scene_cls)
         times = [dur * (i + 0.5) / n for i in range(n)]
@@ -603,7 +623,7 @@ def sheet(scene_cls, n=8, cols=4, out=None, width=1920, times=None, gpu=True):
     cw = (width - gap * (cols + 1)) // cols
     scale = cw / sw
     ch = int(round(sh * scale))
-    imgs, scene = _frames_at(scene_cls, times, scale, gpu)
+    imgs, scene = _frames_at(scene_cls, times, scale, gpu, guides)
     H = rows * ch + gap * (rows + 1)
     surf = skia.Surface(width, H)
     c = surf.getCanvas()
@@ -614,7 +634,7 @@ def sheet(scene_cls, n=8, cols=4, out=None, width=1920, times=None, gpu=True):
         y = gap + (k // cols) * (ch + gap)
         if img is not None:
             c.drawImage(img, x, y)
-        label = f"{t:.1f}s"
+        label = f"{t:.1f}s" + (f"  {tags[k]}" if tags and tags[k] else "")
         tw = font.measureText(label)
         c.drawRect(skia.Rect.MakeXYWH(x, y, tw + 12, font.getSize() + 8), skia.Paint(Color=skia.Color(0, 0, 0, 190)))
         c.drawString(label, x + 6, y + font.getSize() + 1, font, skia.Paint(Color=skia.ColorWHITE, AntiAlias=True))

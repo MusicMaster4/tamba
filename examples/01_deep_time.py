@@ -50,8 +50,8 @@ class DeepTime(Scene):
         a = np.radians(90 + 360 * 300e3 / 230e6)
         tip = Dot(13, fill=FG, glow=24).move_to(ring.center + 270 * np.array([np.cos(a), np.sin(a)]))
         big = Title("23:58", size=190, color=ACCENT2).move_to(120, 110, anchor=LEFT)
-        line = Body("*Homo sapiens* arrives two minutes before midnight.\nAll of written history fits in the last two seconds.",
-                    align="left", size=34).next_to(big, DOWN, 60, align=LEFT)
+        line = Body("*Homo sapiens* arrives two minutes before midnight.", align="left", size=34).next_to(
+            big, DOWN, 60, align=LEFT)
         self.play(ring.enter("fade"), day.enter("draw", dur=1.6), mid.enter("blur", lag=0.15))
         self.play(tip.enter("pop"), big.enter("blur", by="chars"), line.enter("lines").after(0.4))
         self.play(tip.pulse(1.6, dur=1.0))

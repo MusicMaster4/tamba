@@ -11,3 +11,5 @@ from .waffle import Waffle
 from .slope import SlopeChart
 from .histogram import Histogram
 from .notes import Note, Band, Ref
+from .sankey import Sankey
+from .bump import BumpChart
